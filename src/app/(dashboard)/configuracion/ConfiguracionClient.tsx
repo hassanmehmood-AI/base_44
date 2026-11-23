@@ -15,12 +15,14 @@ import { STAGE_LABEL, STAGE_LABEL_ES, Stage } from "@/lib/pipeline";
 import { cn } from "@/lib/cn";
 import type { PipelineStage } from "@/server/repositories/pipelineStages";
 import type { Company } from "@/server/repositories/companies";
+import { getSortedCountryOptions, type CountryCode } from "@/lib/phone";
 import { ROLE_KEYS, MODULE_KEYS, type RoleKey, type ModuleKey } from "@/server/constants";
 import { ROLE_LABEL, ROLE_LABEL_ES } from "@/lib/roles";
 import {
   toggleStageActiveAction,
   moveStageAction,
   createCompanyAction,
+  setCompanyCountryAction,
   createUserAction,
   getUserAccessAction,
   updateUserPermissionsAction,
@@ -742,6 +744,7 @@ export function ConfiguracionClient({
               )}
               {canManageAdmin && <CompanyGmailAccounts companyId={c.id} />}
               {canManageAdmin && <CompanyWebmailAccounts companyId={c.id} />}
+              {canManageAdmin && <CompanyCountryCard companyId={c.id} initialCountry={(c.country as CountryCode | null) ?? null} />}
               {canManageAdmin && (
                 <CompanyZadarmaNumber
                   companyId={c.id}
@@ -1416,6 +1419,61 @@ function CompanyWebmailAccounts({ companyId }: { companyId: string }) {
           await refresh();
         }}
       />
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Company default country — Phase 2 of centralized phone normalization (see
+// lib/phone.ts). Purely a local DB setting: this card never calls any
+// external provider. A company with no country set yet shows "Not set"
+// rather than guessing one — see schema.ts's doc comment on companies.country
+// for why this is never backfilled automatically.
+// -----------------------------------------------------------------------------
+
+function CompanyCountryCard({ companyId, initialCountry }: { companyId: string; initialCountry: CountryCode | null }) {
+  const { t, language } = useLanguage();
+  const [country, setCountry] = useState<CountryCode | "">(initialCountry ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+
+  // Shared with the Add/Edit Contact form's own country selector (see
+  // lib/phone.ts's getSortedCountryOptions) — one implementation, not two
+  // kept in sync by hand.
+  const sortedCountries = useMemo(() => getSortedCountryOptions(language === "es" ? "es" : "en"), [language]);
+  const countryLabel = (code: CountryCode) => sortedCountries.find((c) => c.code === code)?.label ?? code;
+
+  async function handleChange(next: string) {
+    if (!next) return; // the form never offers an empty/"unset" option to pick back to — only ever moves forward to a real country
+    const previous = country;
+    setCountry(next as CountryCode);
+    setSaving(true);
+    setError(undefined);
+    const result = await setCompanyCountryAction(companyId, next as CountryCode);
+    setSaving(false);
+    if (result.error) {
+      setCountry(previous);
+      setError(result.error);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-border pt-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[11px] font-semibold tracking-wide text-text-tertiary">{t("COUNTRY", "PAÍS")}</p>
+        <Badge tone={country ? "green" : "gray"}>{country ? countryLabel(country) : t("Not set", "No establecido")}</Badge>
+      </div>
+      <Select value={country} onChange={(e) => handleChange(e.target.value)} disabled={saving}>
+        <option value="" disabled>
+          {t("Select a country...", "Selecciona un país...")}
+        </option>
+        {sortedCountries.map(({ code, label }) => (
+          <option key={code} value={code}>
+            {label}
+          </option>
+        ))}
+      </Select>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
     </div>
   );
 }

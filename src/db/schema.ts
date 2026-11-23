@@ -26,6 +26,13 @@ export const companies = pgTable("companies", {
   slug: text("slug").notNull(),
   name: text("name").notNull(),
   isActive: boolean("is_active").notNull().default(true),
+  // ISO 3166-1 alpha-2 (e.g. "ES", "US") — the default country assumed for
+  // this company's contacts when normalizing a locally-formatted phone
+  // number (see lib/phone.ts's normalizePhoneToE164). Nullable and NOT
+  // backfilled for existing companies on purpose: never silently guess a
+  // country for a company that hasn't had one explicitly set by a
+  // Superuser (see services/companies.ts's setCompanyCountry).
+  country: text("country"),
   createdAt: createdAt(),
 }, (t) => [
   uniqueIndex("companies_slug_idx").on(t.slug),

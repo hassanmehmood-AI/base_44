@@ -27,3 +27,8 @@ export async function create(input: { name: string; slug: string }): Promise<Com
   const [row] = await getDb().insert(companies).values(input).returning();
   return row;
 }
+
+export async function updateCountry(id: string, country: string): Promise<Company | undefined> {
+  const [row] = await getDb().update(companies).set({ country }).where(eq(companies.id, id)).returning();
+  return row;
+}

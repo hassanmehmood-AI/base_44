@@ -13,6 +13,7 @@ import * as zadarmaNumberOnboardingService from "@/server/services/zadarmaNumber
 import * as zadarmaExtensionOnboardingService from "@/server/services/zadarmaExtensionOnboarding";
 import { UnauthorizedError } from "@/server/services/authorization";
 import type { RoleKey, ModuleKey } from "@/server/constants";
+import type { CountryCode } from "@/lib/phone";
 
 export type ActionResult = { error?: string; ok?: true };
 
@@ -22,6 +23,17 @@ export async function createCompanyAction(name: string): Promise<ActionResult> {
   } catch (e) {
     if (e instanceof UnauthorizedError) return { error: "Only Superusers can add companies." };
     if (e instanceof Error) return { error: e.message };
+    throw e;
+  }
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+export async function setCompanyCountryAction(companyId: string, country: CountryCode): Promise<ActionResult> {
+  try {
+    await companiesService.setCompanyCountry(companyId, country);
+  } catch (e) {
+    if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
     throw e;
   }
   revalidatePath("/configuracion");
