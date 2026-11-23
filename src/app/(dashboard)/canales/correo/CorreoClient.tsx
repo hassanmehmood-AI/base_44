@@ -1092,6 +1092,7 @@ function UnassignedEmailPanel({
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | undefined>();
+  const [pendingDuplicate, setPendingDuplicate] = useState<{ contactId: string; contactName: string } | null>(null);
 
   async function handleLink() {
     if (!contactId) return;
@@ -1106,17 +1107,26 @@ function UnassignedEmailPanel({
     onLinked();
   }
 
-  async function handleCreateAndLink() {
-    if (!newName.trim()) return;
+  async function submitCreateAndLink(confirmDuplicate: boolean) {
     setCreating(true);
     setCreateError(undefined);
-    const result = await createContactAndLinkEmailConversationAction(conversation.id, { name: newName.trim() });
+    const result = await createContactAndLinkEmailConversationAction(conversation.id, { name: newName.trim(), confirmDuplicate });
     setCreating(false);
+    if (result.duplicateWarning) {
+      setPendingDuplicate(result.duplicateWarning);
+      return;
+    }
+    setPendingDuplicate(null);
     if (result.error) {
       setCreateError(result.error);
       return;
     }
     onLinked();
+  }
+
+  async function handleCreateAndLink() {
+    if (!newName.trim()) return;
+    await submitCreateAndLink(false);
   }
 
   return (
@@ -1150,11 +1160,37 @@ function UnassignedEmailPanel({
         <label className="text-[11px] font-semibold tracking-wide text-text-secondary">
           {t("OR CREATE A NEW CONTACT", "O CREAR UN CONTACTO NUEVO")}
         </label>
-        <Input placeholder={t("Full name", "Nombre completo")} value={newName} onChange={(e) => setNewName(e.target.value)} />
+        <Input
+          placeholder={t("Full name", "Nombre completo")}
+          value={newName}
+          onChange={(e) => {
+            setNewName(e.target.value);
+            setPendingDuplicate(null);
+          }}
+        />
         {createError && <p className="text-[12.5px] text-danger">{createError}</p>}
-        <Button variant="outline" disabled={!newName.trim() || creating} onClick={handleCreateAndLink} className="w-full">
-          {creating ? t("Creating...", "Creando...") : t("Create & link", "Crear y asociar")}
-        </Button>
+        {pendingDuplicate ? (
+          <div className="flex flex-col gap-2 rounded-lg bg-warning-50 p-2.5">
+            <p className="text-[12.5px] text-warning-700">
+              {t(
+                `A contact named "${pendingDuplicate.contactName}" already has this email address in this company.`,
+                `Ya existe un contacto llamado "${pendingDuplicate.contactName}" con este correo electrónico en esta empresa.`
+              )}
+            </p>
+            <div className="flex gap-2">
+              <Button variant="outline" disabled={creating} onClick={() => setPendingDuplicate(null)} className="flex-1">
+                {t("Cancel", "Cancelar")}
+              </Button>
+              <Button disabled={creating} onClick={() => submitCreateAndLink(true)} className="flex-1">
+                {creating ? t("Creating...", "Creando...") : t("Create anyway", "Crear de todas formas")}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Button variant="outline" disabled={!newName.trim() || creating} onClick={handleCreateAndLink} className="w-full">
+            {creating ? t("Creating...", "Creando...") : t("Create & link", "Crear y asociar")}
+          </Button>
+        )}
       </div>
 
       <div className="flex flex-1 flex-col gap-3 overflow-y-auto border-t border-border pt-4">

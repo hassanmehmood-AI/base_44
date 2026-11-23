@@ -48,6 +48,8 @@ import { readSpreadsheetFile, type SpreadsheetWorkbook } from "@/lib/spreadsheet
 import { ImportResultSummaryView, type ImportResultSummary } from "@/components/ImportResultSummary";
 import type { ContactWithJoins } from "@/server/repositories/contacts";
 import type { PipelineStage } from "@/server/repositories/pipelineStages";
+import { normalizePhoneToE164, getSortedCountryOptions, type CountryCode } from "@/lib/phone";
+import { getDefaultNewLeadStageId } from "@/lib/pipeline";
 import type { ActivityWithAuthor } from "@/server/repositories/activities";
 import type { UserWithRole } from "@/server/repositories/users";
 import type { TaskWithAssignee } from "@/server/repositories/tasks";
@@ -106,7 +108,7 @@ const CHANNEL_OPTIONS: { value: string; type: string; channel: string; labelEn: 
   { value: "SOCIAL", type: "SOCIAL", channel: "SOCIAL", labelEn: "Social media", labelEs: "Redes sociales" },
 ];
 
-type CompanyOption = { id: string; name: string };
+type CompanyOption = { id: string; name: string; country: CountryCode | null };
 /** Matches the fields CrmClient actually reads off the richer
  * CampaignWithJoins the server passes down (see server/repositories/campaigns.ts) —
  * createdAt is only here to disambiguate same-name-same-company campaigns in
@@ -720,7 +722,7 @@ export function CrmClient({
         <ContactForm
           companies={companies}
           onSubmit={async (values) => {
-            const stageId = stages[0]?.id;
+            const stageId = getDefaultNewLeadStageId(stages);
             if (!stageId) return { error: "No pipeline stage configured." };
             const result = await createContactAction({ ...values, pipelineStageId: stageId });
             if (result.ok) {
@@ -737,6 +739,7 @@ export function CrmClient({
         <Modal open={editOpen} onClose={() => setEditOpen(false)} title={t("Edit contact", "Editar contacto")}>
           <ContactForm
             initial={selected}
+            companies={companies}
             onSubmit={async (values) => {
               const result = await updateContactAction(selected.id, values);
               if (result.ok) {
@@ -803,7 +806,7 @@ export function CrmClient({
         <ImportContactsPanel
           companies={companies}
           defaultCompanyId={companies.find((c) => c.name === activeCompany)?.id}
-          pipelineStageId={stages[0]?.id}
+          pipelineStageId={getDefaultNewLeadStageId(stages)}
           onImported={() => {
             setImportOpen(false);
             router.refresh();
@@ -1425,6 +1428,25 @@ function ClassifyPanel({
 // Create / edit contact form (shared shape, different submit behavior)
 // -----------------------------------------------------------------------------
 
+/** Resolves what the country selector should show when the form first
+ * mounts — never guessed beyond these two well-defined rules, checked in
+ * order: (1) if editing a contact whose phone is already a valid
+ * international number, trust that number's OWN embedded country (Phase 1's
+ * normalizePhoneToE164 already extracts this correctly); (2) otherwise fall
+ * back to the currently-selected company's configured default country (set
+ * in Configuración — see CompanyCountryCard). Neither rule applying at all
+ * (a brand-new contact whose company has no country set yet) correctly
+ * leaves this blank — never fabricated. Exported only so it reads clearly
+ * next to its two callers (the initial useState and the company-change
+ * effect below), not meant to be called from anywhere else. */
+function resolveDefaultCountry(initialPhone: string | null | undefined, company: CompanyOption | undefined): CountryCode | "" {
+  if (initialPhone) {
+    const parsed = normalizePhoneToE164(initialPhone);
+    if (parsed.ok && parsed.country) return parsed.country;
+  }
+  return company?.country ?? "";
+}
+
 function ContactForm({
   initial,
   companies,
@@ -1440,31 +1462,80 @@ function ContactForm({
     phone: string;
     email: string;
     leadSource: string;
-  }) => Promise<{ error?: string; ok?: true }>;
+    country?: CountryCode;
+    confirmDuplicate?: boolean;
+  }) => Promise<{ error?: string; ok?: true; duplicateWarning?: { contactId: string; contactName: string } }>;
   submitLabel: string;
 }) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [name, setName] = useState(initial?.name ?? "");
   const [businessName, setBusinessName] = useState(initial?.businessName ?? "");
   const [phone, setPhone] = useState(initial?.phone ?? "");
   const [email, setEmail] = useState(initial?.email ?? "");
   const [leadSource, setLeadSource] = useState(initial?.leadSource ?? "");
   const [companyId, setCompanyId] = useState(initial?.companyId ?? companies?.[0]?.id ?? "");
+  const [country, setCountry] = useState<CountryCode | "">(() =>
+    resolveDefaultCountry(initial?.phone, companies?.find((c) => c.id === (initial?.companyId ?? companies?.[0]?.id)))
+  );
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
+  const [pendingDuplicate, setPendingDuplicate] = useState<{ contactId: string; contactName: string } | null>(null);
+
+  // Decision: once the agent manually picks a country, switching the
+  // company dropdown again (Add Contact only — Edit has no company
+  // selector, see the `!initial` guard on the Select below) never silently
+  // overwrites that choice. Only re-derives automatically while the agent
+  // hasn't touched the field themselves.
+  const countryTouchedRef = useRef(false);
+  const skipFirstCompanyEffectRef = useRef(true);
+  useEffect(() => {
+    // Skip the mount-time firing — the useState initializer above already
+    // resolved the correct initial value (including the phone-derived
+    // country for Edit, which this effect doesn't know how to check); this
+    // effect exists only to react to a LATER company change.
+    if (skipFirstCompanyEffectRef.current) {
+      skipFirstCompanyEffectRef.current = false;
+      return;
+    }
+    if (countryTouchedRef.current) return;
+    const company = companies?.find((c) => c.id === companyId);
+    setCountry(company?.country ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-derive on companyId changing, not on `companies` identity or countryTouchedRef
+  }, [companyId]);
+
+  const sortedCountries = useMemo(() => getSortedCountryOptions(language === "es" ? "es" : "en"), [language]);
+  const phoneNeedsCountry = phone.trim().length > 0 && !country;
+
+  async function submit(confirmDuplicate: boolean) {
+    setSaving(true);
+    setError(undefined);
+    const result = await onSubmit({
+      companyId,
+      name,
+      businessName,
+      phone,
+      email,
+      leadSource,
+      country: country || undefined,
+      confirmDuplicate,
+    });
+    setSaving(false);
+    if (result.duplicateWarning) {
+      setPendingDuplicate(result.duplicateWarning);
+      return;
+    }
+    setPendingDuplicate(null);
+    if (result.error) setError(result.error);
+  }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setSaving(true);
-    setError(undefined);
-    const result = await onSubmit({ companyId, name, businessName, phone, email, leadSource });
-    setSaving(false);
-    if (result.error) setError(result.error);
+    await submit(false);
   }
 
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-      {companies && (
+      {companies && !initial && (
         <Field label={t("COMPANY", "EMPRESA")}>
           <Select value={companyId} onChange={(e) => setCompanyId(e.target.value)} required>
             {companies.map((c) => (
@@ -1481,9 +1552,30 @@ function ContactForm({
       <Field label={t("BUSINESS NAME", "NOMBRE DE EMPRESA")}>
         <Input value={businessName} onChange={(e) => setBusinessName(e.target.value)} />
       </Field>
+      <Field label={t("COUNTRY", "PAÍS")}>
+        <Select
+          value={country}
+          onChange={(e) => {
+            countryTouchedRef.current = true;
+            setCountry(e.target.value as CountryCode);
+          }}
+        >
+          <option value="">{t("Select a country...", "Selecciona un país...")}</option>
+          {sortedCountries.map(({ code, label }) => (
+            <option key={code} value={code}>
+              {label}
+            </option>
+          ))}
+        </Select>
+      </Field>
       <Field label={t("PHONE", "TELÉFONO")}>
         <Input value={phone} onChange={(e) => setPhone(e.target.value)} />
       </Field>
+      {phoneNeedsCountry && (
+        <p className="-mt-2 text-[12px] text-text-tertiary">
+          {t("Select a country to save this phone number.", "Selecciona un país para guardar este número de teléfono.")}
+        </p>
+      )}
       <Field label={t("EMAIL", "CORREO ELECTRÓNICO")}>
         <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
       </Field>
@@ -1493,9 +1585,28 @@ function ContactForm({
 
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
-      <Button type="submit" disabled={saving} className="mt-1 w-full">
-        {saving ? t("Saving...", "Guardando...") : submitLabel}
-      </Button>
+      {pendingDuplicate ? (
+        <div className="flex flex-col gap-3 rounded-lg bg-warning-50 p-3">
+          <p className="text-[13px] text-warning-700">
+            {t(
+              `A contact named "${pendingDuplicate.contactName}" already has this phone number in this company.`,
+              `Ya existe un contacto llamado "${pendingDuplicate.contactName}" con este número de teléfono en esta empresa.`
+            )}
+          </p>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" onClick={() => setPendingDuplicate(null)} disabled={saving}>
+              {t("Cancel", "Cancelar")}
+            </Button>
+            <Button type="button" onClick={() => submit(true)} disabled={saving}>
+              {saving ? t("Saving...", "Guardando...") : t("Save anyway", "Guardar de todas formas")}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button type="submit" disabled={saving || phoneNeedsCountry} className="mt-1 w-full">
+          {saving ? t("Saving...", "Guardando...") : submitLabel}
+        </Button>
+      )}
     </form>
   );
 }
@@ -1530,7 +1641,12 @@ function ImportContactsPanel({
   const [error, setError] = useState<string | undefined>();
   const [result, setResult] = useState<ImportResultSummary | null>(null);
 
-  const validRows = rows?.filter((r) => r.valid) ?? [];
+  // `row` is computed against the FULL parsed table (1-indexed, header
+  // already excluded by mapTableToContactRows) BEFORE filtering out invalid
+  // rows — this is what lets a flagged phone (see handleImport below) be
+  // traced back to its real position in the uploaded file, not just its
+  // position among valid rows.
+  const validRows = (rows ?? []).map((r, i) => ({ ...r, row: i + 1 })).filter((r) => r.valid);
   const invalidCount = (rows?.length ?? 0) - validRows.length;
   const truncated = validRows.length > MAX_CONTACTS_IMPORT_ROWS;
 
@@ -1594,6 +1710,7 @@ function ImportContactsPanel({
       phone: r.phone,
       email: r.email,
       leadSource: r.leadSource,
+      row: r.row,
     }));
     const res = await importContactsAction(companyId, pipelineStageId, rowsToSend);
     setImporting(false);
@@ -1606,6 +1723,8 @@ function ImportContactsPanel({
       created: res.created ?? 0,
       duplicatesInFile: res.duplicatesInFile ?? 0,
       duplicatesExisting: res.duplicatesExisting ?? 0,
+      phoneNeedsReview: res.phoneNeedsReview ?? 0,
+      phoneReviewItems: res.phoneReviewItems ?? [],
     });
   }
 

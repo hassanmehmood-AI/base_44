@@ -72,3 +72,21 @@ export const STAGE_TONE: Record<Stage, "green" | "amber" | "blue" | "gray" | "re
   PEDIDO_REALIZADO: "green",
   PERDIDO: "red",
 };
+
+/** The stage a brand-new contact/lead should start in: explicitly the
+ * "New lead" stage (by its stable key, NUEVO_LEAD), never "whichever stage
+ * currently happens to be first in the list" — stage `position` is a
+ * Superuser-reorderable display order (see Configuración's stage reorder
+ * feature), not a semantic guarantee that index 0 means "new." Falls back
+ * to stages[0] only if NUEVO_LEAD has been deactivated/is missing, so this
+ * can never leave a create flow without a stage at all.
+ *
+ * Deliberately generic/structural (not importing the DB-inferred
+ * PipelineStage type from server/repositories/pipelineStages) so this one
+ * pure, framework-agnostic module stays usable from both client components
+ * (CrmClient.tsx's Add/Edit Contact form) and server services
+ * (email.ts/whatsapp.ts's createContactAndLinkConversation) without either
+ * side depending on the other's layer. */
+export function getDefaultNewLeadStageId<T extends { id: string; key: string }>(stages: T[]): string | undefined {
+  return stages.find((s) => s.key === "NUEVO_LEAD")?.id ?? stages[0]?.id;
+}

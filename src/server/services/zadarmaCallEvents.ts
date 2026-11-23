@@ -4,10 +4,12 @@ import type { ZadarmaCallEvent } from "@/server/repositories/zadarmaCallEvents";
 import * as zadarmaNumbersRepo from "@/server/repositories/zadarmaNumbers";
 import * as zadarmaExtensionsRepo from "@/server/repositories/zadarmaExtensions";
 import * as contactsRepo from "@/server/repositories/contacts";
+import * as companiesRepo from "@/server/repositories/companies";
 import * as callsRepo from "@/server/repositories/calls";
 import * as activitiesRepo from "@/server/repositories/activities";
 import * as zadarmaProvider from "@/server/integrations/zadarma";
 import type { CallDirection, CallStatus } from "@/server/constants";
+import { phoneEquals, type CountryCode } from "@/lib/phone";
 
 /** Turns verified Zadarma PBX webhook events into automatic `calls` history
  * — the real-integration counterpart to whatsapp.ts's
@@ -36,7 +38,12 @@ export function normalizePhoneDigits(raw: string | null | undefined): string {
 /** Matches two phone numbers that may differ only by a leading `+`,
  * spacing, or a leading country-code/trunk digit some providers add or drop
  * — exact digit-suffix comparison, never a fuzzy/partial match shorter than
- * 7 digits (too easy to collide). Exported for tests. */
+ * 7 digits (too easy to collide). Exported for tests.
+ *
+ * Kept as its own function (not folded into matchesContactPhone below) and
+ * still used as-is by zadarmaExtensionOnboarding.ts's Caller ID check —
+ * Phase 5 deliberately does not touch that call site (see this file's own
+ * module comment update below). */
 export function phonesMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   const da = normalizePhoneDigits(a);
   const db = normalizePhoneDigits(b);
@@ -44,6 +51,26 @@ export function phonesMatch(a: string | null | undefined, b: string | null | und
   const shorter = da.length <= db.length ? da : db;
   const longer = da.length <= db.length ? db : da;
   return longer.endsWith(shorter);
+}
+
+/** Phase 5 of centralized phone normalization (see lib/phone.ts) — the
+ * contact-matching counterpart. Deliberately layered, never a replacement:
+ * tries the stricter, country-aware phoneEquals() FIRST (reusing phone.ts
+ * directly, per the "one centralized point" requirement) — this is the
+ * real correctness gain, since it can tell apart two different countries'
+ * numbers that happen to share the same trailing digits, which the old
+ * digit-suffix check could not. Falls back to the EXISTING phonesMatch,
+ * completely unchanged, whenever phoneEquals can't decide (most commonly:
+ * a legacy local-format contact phone with no country embedded, and no
+ * companyCountry available to supply one) — this is what guarantees every
+ * call that matches correctly TODAY keeps matching after this change,
+ * confirmed against real data: as of this phase, roughly 84% of this CRM's
+ * contact phone numbers are still legacy local-format, not yet E.164 (see
+ * Phase 3/4's normalization, which only applies going forward). Exported
+ * for tests. */
+export function matchesContactPhone(contactPhone: string | null | undefined, incomingNumber: string, companyCountry: CountryCode | undefined): boolean {
+  if (contactPhone && phoneEquals(contactPhone, incomingNumber, companyCountry)) return true;
+  return phonesMatch(contactPhone, incomingNumber);
 }
 
 /** Zadarma's documented `disposition` values (per its API reference) mapped
@@ -152,8 +179,17 @@ async function createCallFromMatch(input: {
   const status = mapDispositionToStatus(input.disposition);
   if (!status) return false; // unrecognized disposition — never guess
 
+  // Server-side, re-derived every time from this company's OWN configured
+  // country (see services/companies.ts's setCompanyCountry) — never
+  // trusted from any caller, same "verified server-side" rule already
+  // applied to Phase 4's CSV import. A company with no country configured
+  // yet simply falls through to matchesContactPhone's existing phonesMatch
+  // fallback, never a crash, never a guess.
+  const company = await companiesRepo.findById(input.companyId);
+  const companyCountry = (company?.country as CountryCode | null) ?? undefined;
+
   const candidates = await contactsRepo.findIdsAndPhonesByCompanyId(input.companyId);
-  const match = candidates.find((c) => phonesMatch(c.phone, input.counterpartNumber));
+  const match = candidates.find((c) => matchesContactPhone(c.phone, input.counterpartNumber, companyCountry));
   if (!match) return false; // no existing contact — documented limitation, never fabricate one
 
   const durationSeconds = input.duration ? Number.parseInt(input.duration, 10) : null;
@@ -196,21 +232,43 @@ async function createCallFromMatch(input: {
   }
 }
 
+/** Phase 5 fix: findActiveByNumber alone is an EXACT string match against
+ * zadarma_numbers.number, which is confirmed (live query against this CRM's
+ * own data) to be stored WITHOUT a leading "+" (e.g. "34865443004"). If
+ * Zadarma's webhook ever sends `called_did` WITH a "+" (a real, plausible
+ * format difference — this exact mismatch is what Phase 2's Caller ID fix
+ * already had to work around for a different field), the exact lookup
+ * would silently find nothing and the inbound call would never be logged
+ * at all, with no error anywhere. Tries the exact (fast, indexed) lookup
+ * first; only falls back to a digit-suffix scan over the small set of
+ * currently-ACTIVE numbers when that exact lookup finds nothing — never
+ * the other way around, so this can only ever resolve a company in a
+ * strict superset of cases the old code already handled, never fewer.
+ * Exported for tests. */
+export async function resolveCompanyForDialedNumber(calledDid: string): Promise<string | undefined> {
+  const exact = await zadarmaNumbersRepo.findActiveByNumber(calledDid);
+  if (exact?.companyId) return exact.companyId;
+
+  const activeNumbers = await zadarmaNumbersRepo.findAllActive();
+  const fallbackMatch = activeNumbers.find((n) => phonesMatch(n.number, calledDid));
+  return fallbackMatch?.companyId ?? undefined;
+}
+
 /** NOTIFY_END: caller_id is the external party, called_did is the
  * company's own Zadarma number that was dialed — resolved to a company via
- * zadarmaNumbersRepo.findActiveByNumber (the reverse of calls.ts's own
- * company->number lookup). */
+ * resolveCompanyForDialedNumber above (an exact lookup with a digit-suffix
+ * fallback, the reverse of calls.ts's own company->number lookup). */
 async function autoLogInboundCall(fields: Record<string, string | undefined>): Promise<boolean> {
   const calledDid = fields.called_did;
   const callerId = fields.caller_id;
   if (!calledDid || !callerId) return false;
 
-  const number = await zadarmaNumbersRepo.findActiveByNumber(calledDid);
-  if (!number?.companyId) return false;
+  const companyId = await resolveCompanyForDialedNumber(calledDid);
+  if (!companyId) return false;
 
   const callStart = fields.call_start ? new Date(fields.call_start) : new Date();
   return createCallFromMatch({
-    companyId: number.companyId,
+    companyId,
     counterpartNumber: callerId,
     direction: "INBOUND",
     disposition: fields.disposition,

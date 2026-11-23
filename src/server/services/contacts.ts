@@ -8,6 +8,7 @@ import { assertAssignableUser, assertManagerCanAssign } from "@/server/services/
 import { assertCompanyAccess, requireSession } from "@/server/services/authorization";
 import { UnauthorizedError } from "@/server/services/authorization";
 import { LOST_STAGE_KEYS, STAGE_LABEL, type Stage } from "@/lib/pipeline";
+import { normalizePhoneToE164, type CountryCode } from "@/lib/phone";
 
 const VALID_STAGE_KEYS = new Set(Object.keys(STAGE_LABEL));
 const LOST_KEY_SET = new Set<string>(LOST_STAGE_KEYS);
@@ -102,6 +103,119 @@ export async function getContact(id: string) {
  * campaigns.ts's importCampaignMembers). The Manager then uses the existing,
  * already team-scoped Manual Assign or (for campaign leads) Auto Assign to
  * place it with their own Online agent. */
+/** Phase 3 of centralized phone normalization (see lib/phone.ts) — shared by
+ * createContact/updateContactCore below. Only ever called when a country
+ * was actually provided (every OTHER existing caller of those two functions
+ * — CSV import, WhatsApp's contact creation, campaign-lead creation — omits
+ * `country` entirely, so this never runs for them; behavior for those
+ * callers is completely unchanged). Returns the phone to actually persist:
+ * the raw value unchanged if empty (nothing to normalize), or the
+ * normalized E.164 string. Throws a clear, specific Error — same convention
+ * as every other validation in this file — on an invalid/ambiguous number,
+ * rather than silently storing an un-normalized or partially-wrong value. */
+function resolvePhoneToStore(phone: string | null | undefined, country: CountryCode | undefined): string | null {
+  if (!phone || !phone.trim()) return phone ?? null;
+  if (!country) return phone; // no country given — can't normalize, store as typed (matches today's behavior)
+
+  const result = normalizePhoneToE164(phone, country);
+  if (!result.ok) {
+    if (result.reason === "INVALID") throw new Error(`"${phone}" isn't a valid phone number for the selected country.`);
+    // AMBIGUOUS_NO_COUNTRY can't actually happen here (a country was given),
+    // but handled defensively rather than assumed impossible.
+    throw new Error(`Select a country to save "${phone}" as a phone number.`);
+  }
+  return result.e164;
+}
+
+/** Pure duplicate-phone matching — the one piece of real logic behind the
+ * Add/Edit Contact form's duplicate warning, deliberately extracted so it's
+ * unit-testable without a database or session (see contacts.test.ts), same
+ * convention as this codebase's other pure decision functions (e.g.
+ * zadarmaExtensionOnboarding.ts's evaluateReactivation). Takes the NEW
+ * contact's already-normalized E.164 number and a list of EXISTING
+ * candidates whose raw phone values may still be in any legacy format
+ * (never rewritten — see schema.ts's doc comment on contacts.phone): each
+ * candidate is normalized here, on the fly, using the company's own default
+ * country as a best-effort assumption; a candidate whose value still can't
+ * be normalized is silently skipped — never guessed, never a crash. Returns
+ * the first real match, or null if none. */
+export function findDuplicatePhoneMatch(
+  newE164: string,
+  candidates: { id: string; name: string; phone: string | null }[],
+  companyCountry: CountryCode | undefined
+): { id: string; name: string } | null {
+  for (const candidate of candidates) {
+    if (!candidate.phone) continue;
+    const normalized = normalizePhoneToE164(candidate.phone, companyCountry);
+    if (normalized.ok && normalized.e164 === newE164) return { id: candidate.id, name: candidate.name };
+  }
+  return null;
+}
+
+/** The Add/Edit Contact form's "is this phone already used in this
+ * company?" pre-check — called BEFORE createContact/updateContactCore, so a
+ * detected duplicate never gets created in the first place (the caller
+ * shows a warning and only proceeds, with `confirmDuplicate`, on explicit
+ * confirmation). Returns null (no warning) whenever the phone itself can't
+ * be normalized yet (empty/invalid/ambiguous) — that case is reported
+ * separately, by createContact/updateContactCore's own validation, not
+ * duplicated here. Company-scoped exactly like every other contact lookup;
+ * `excludeContactId` is what makes editing a contact's own unchanged number
+ * never match against itself. */
+export async function checkDuplicatePhoneForCompany(
+  companyId: string,
+  rawPhone: string,
+  country: CountryCode | undefined,
+  excludeContactId?: string
+): Promise<{ id: string; name: string } | null> {
+  await assertCompanyAccess(companyId);
+  if (!rawPhone.trim()) return null;
+
+  const normalized = normalizePhoneToE164(rawPhone, country);
+  if (!normalized.ok) return null;
+
+  const candidates = await contactsRepo.findPhoneCandidatesByCompanyId(companyId, excludeContactId);
+  return findDuplicatePhoneMatch(normalized.e164, candidates, country);
+}
+
+/** Phase 7 — the email equivalent of findDuplicatePhoneMatch above. An
+ * email address has no formatting ambiguity the way a phone number does
+ * (no country, no local-vs-international distinction) — "canonical form"
+ * is simply trim + lowercase, which normalizeEmail below already does and
+ * already did correctly before this phase (reused as-is from CSV import's
+ * own dedup, never duplicated). Exported for tests, same convention as
+ * findDuplicatePhoneMatch. */
+export function findDuplicateEmailMatch(
+  newEmail: string,
+  candidates: { id: string; name: string; email: string | null }[]
+): { id: string; name: string } | null {
+  const normalizedNew = normalizeEmail(newEmail);
+  if (!normalizedNew) return null;
+  for (const candidate of candidates) {
+    if (normalizeEmail(candidate.email) === normalizedNew) return { id: candidate.id, name: candidate.name };
+  }
+  return null;
+}
+
+/** The email equivalent of checkDuplicatePhoneForCompany above — used by
+ * email.ts's createContactAndLinkConversation (the Unassigned Email
+ * Inbox's "create new contact" step) BEFORE actually creating anything, so
+ * a detected duplicate never gets created in the first place. Company-
+ * scoped exactly like every other contact lookup; `excludeContactId` is
+ * what makes editing a contact's own unchanged email never match against
+ * itself. */
+export async function checkDuplicateEmailForCompany(
+  companyId: string,
+  rawEmail: string,
+  excludeContactId?: string
+): Promise<{ id: string; name: string } | null> {
+  await assertCompanyAccess(companyId);
+  if (!normalizeEmail(rawEmail)) return null;
+
+  const candidates = await contactsRepo.findEmailCandidatesByCompanyId(companyId, excludeContactId);
+  return findDuplicateEmailMatch(rawEmail, candidates);
+}
+
 export async function createContact(input: {
   companyId: string;
   name: string;
@@ -111,12 +225,17 @@ export async function createContact(input: {
   leadSource?: string | null;
   pipelineStageId: string;
   assignedUserId?: string | null;
+  /** Only ever passed by the Add Contact form (see crm/actions.ts) — every
+   * other existing caller omits this, leaving phone handling completely
+   * unchanged for them. */
+  country?: CountryCode;
 }) {
   const session = await assertCompanyAccess(input.companyId);
   if (input.assignedUserId !== undefined) {
     await assertAssignableUser(input.assignedUserId);
     await assertManagerCanAssign(session, input.assignedUserId, input.companyId, null);
   }
+  const phoneToStore = resolvePhoneToStore(input.phone, input.country);
 
   return contactsRepo.withTransaction(async (tx) => {
     let assignedUserId = input.assignedUserId ?? null;
@@ -135,7 +254,7 @@ export async function createContact(input: {
         companyId: input.companyId,
         name: input.name,
         businessName: input.businessName,
-        phone: input.phone,
+        phone: phoneToStore,
         email: input.email,
         leadSource: input.leadSource,
         pipelineStageId: input.pipelineStageId,
@@ -174,11 +293,6 @@ function normalizeEmail(email: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function normalizePhone(phone: string | null | undefined): string | null {
-  const digits = (phone ?? "").replace(/\D/g, "");
-  return digits.length > 0 ? digits : null;
-}
-
 /** CSV/Excel import (CRM "Import Excel/CSV"): the client already parsed and
  * previewed the file, so this only re-validates (never trust client input)
  * and bulk-inserts. Every row lands in the same company/stage — one row's
@@ -193,13 +307,38 @@ function normalizePhone(phone: string | null | undefined): string | null {
  * every newly created row gets it (same per-company cursor as createContact —
  * one lock acquisition for the whole batch, so a 20-row import distributes
  * fairly across agents in one atomic pass, not 20 separate races). */
+/** One row whose phone couldn't be normalized — `row` is its 1-indexed
+ * position within the uploaded file's data rows (header excluded), `phone`
+ * is exactly what was typed/pasted in that cell. Returned only to the
+ * authenticated caller who uploaded the file (the import-result UI), never
+ * written to a server console.log/console.error anywhere in this module —
+ * confirmed by grep, not assumed. */
+export type ImportPhoneReviewItem = { row: number; phone: string };
+
 export type ImportContactsResult = {
   totalRows: number;
   created: number;
   duplicatesInFile: number;
   duplicatesExisting: number;
+  phoneNeedsReview: number;
+  phoneReviewItems: ImportPhoneReviewItem[];
   contactIds: string[];
 };
+
+/** Phase 4 of centralized phone normalization (see lib/phone.ts) — the bulk-
+ * import counterpart to resolvePhoneToStore above. Deliberately never
+ * throws (unlike the single-contact form, a 500-row import can't fail the
+ * whole file over one bad phone): an invalid/ambiguous number is reported
+ * back via `needsReview`, and the row is still imported with its phone left
+ * blank rather than silently storing a wrong/partial value or dropping the
+ * lead entirely. */
+export function resolveImportRowPhone(phone: string | null | undefined, country: CountryCode | undefined): { phone: string | null; needsReview: boolean } {
+  const trimmed = (phone ?? "").trim();
+  if (!trimmed) return { phone: null, needsReview: false };
+  const result = normalizePhoneToE164(trimmed, country);
+  if (!result.ok) return { phone: null, needsReview: true };
+  return { phone: result.e164, needsReview: false };
+}
 
 export async function importContacts(
   companyId: string,
@@ -210,12 +349,26 @@ export async function importContacts(
     phone?: string | null;
     email?: string | null;
     leadSource?: string | null;
+    /** 1-indexed position of this row within the uploaded file's data rows
+     * (header excluded) — used only to build phoneReviewItems so a flagged
+     * row can be traced back to the original file; never affects import
+     * order, assignment, or dedup logic. Defaults to this row's own
+     * position within `rows` when the caller omits it. */
+    row?: number;
   }>,
   options?: { skipRoundRobin?: boolean }
 ): Promise<ImportContactsResult> {
   const session = await assertCompanyAccess(companyId);
   const totalRows = rows.length;
-  const empty = { totalRows, created: 0, duplicatesInFile: 0, duplicatesExisting: 0, contactIds: [] };
+  const empty: ImportContactsResult = {
+    totalRows,
+    created: 0,
+    duplicatesInFile: 0,
+    duplicatesExisting: 0,
+    phoneNeedsReview: 0,
+    phoneReviewItems: [],
+    contactIds: [],
+  };
   if (rows.length === 0) return empty;
   if (rows.length > MAX_IMPORT_ROWS) throw new Error(`Can't import more than ${MAX_IMPORT_ROWS} contacts at once.`);
 
@@ -223,6 +376,17 @@ export async function importContacts(
   // client input), so this is a defensive re-check, not the primary filter.
   const validRows = rows.filter((r) => r.name.trim().length > 0);
   if (validRows.length === 0) return empty;
+
+  // Requirement: the country used to normalize phones is "verified server-
+  // side" — always re-derived here from this company's OWN configured
+  // country (see services/companies.ts's setCompanyCountry), never trusted
+  // from any caller/client input. A company with no country configured yet
+  // simply can't normalize a local-format number (see
+  // resolveImportRowPhone/normalizePhoneToE164's own "never guess" rule) —
+  // an already-international number in the file still normalizes correctly
+  // regardless, since it never needed a country to begin with.
+  const company = await companiesRepo.findById(companyId);
+  const country = (company?.country as CountryCode | null) ?? undefined;
 
   // Duplicate check, scoped to this company only (never compared across
   // companies — a shared email/phone in a different company is not a
@@ -233,37 +397,55 @@ export async function importContacts(
   // compare. Existing contacts are only ever skipped, never overwritten.
   const existing = await contactsRepo.findEmailsAndPhonesByCompanyId(companyId);
   const existingEmails = new Set(existing.map((c) => normalizeEmail(c.email)).filter((v): v is string => v !== null));
-  const existingPhones = new Set(existing.map((c) => normalizePhone(c.phone)).filter((v): v is string => v !== null));
+  // E.164-based, not digit-only: a historical contact's phone is never
+  // rewritten (see schema.ts's doc comment on contacts.phone), so it's
+  // normalized here, on the fly, using this same company's default country
+  // as a best-effort assumption — a legacy value that still can't be
+  // normalized under that assumption is silently excluded from this Set,
+  // never guessed, never a crash (same principle already proven in
+  // Phases 1-3's own tests).
+  const existingPhonesE164 = new Set(
+    existing
+      .map((c) => (c.phone ? normalizePhoneToE164(c.phone, country) : null))
+      .filter((r): r is { ok: true; e164: string; country?: CountryCode } => r !== null && r.ok)
+      .map((r) => r.e164)
+  );
 
   const seenEmails = new Set<string>();
   const seenPhones = new Set<string>();
   let duplicatesInFile = 0;
   let duplicatesExisting = 0;
-  const dedupedRows: typeof validRows = [];
+  let phoneNeedsReview = 0;
+  const phoneReviewItems: ImportPhoneReviewItem[] = [];
+  const dedupedRows: { name: string; businessName?: string | null; phone: string | null; email?: string | null; leadSource?: string | null }[] = [];
 
-  for (const r of validRows) {
+  validRows.forEach((r, index) => {
     const email = normalizeEmail(r.email);
-    const phone = normalizePhone(r.phone);
+    const { phone, needsReview } = resolveImportRowPhone(r.phone, country);
+    if (needsReview) {
+      phoneNeedsReview++;
+      phoneReviewItems.push({ row: r.row ?? index + 1, phone: (r.phone ?? "").trim() });
+    }
 
     if (email || phone) {
       const inFile = (email !== null && seenEmails.has(email)) || (phone !== null && seenPhones.has(phone));
       if (inFile) {
         duplicatesInFile++;
-        continue;
+        return;
       }
-      const inDb = (email !== null && existingEmails.has(email)) || (phone !== null && existingPhones.has(phone));
+      const inDb = (email !== null && existingEmails.has(email)) || (phone !== null && existingPhonesE164.has(phone));
       if (inDb) {
         duplicatesExisting++;
-        continue;
+        return;
       }
       if (email) seenEmails.add(email);
       if (phone) seenPhones.add(phone);
     }
-    dedupedRows.push(r);
-  }
+    dedupedRows.push({ name: r.name, businessName: r.businessName, phone, email: r.email, leadSource: r.leadSource });
+  });
 
   if (dedupedRows.length === 0) {
-    return { totalRows, created: 0, duplicatesInFile, duplicatesExisting, contactIds: [] };
+    return { totalRows, created: 0, duplicatesInFile, duplicatesExisting, phoneNeedsReview, phoneReviewItems, contactIds: [] };
   }
 
   return contactsRepo.withTransaction(async (tx) => {
@@ -287,7 +469,7 @@ export async function importContacts(
         pipelineStageId,
         name: r.name.trim(),
         businessName: r.businessName?.trim() || null,
-        phone: r.phone?.trim() || null,
+        phone: r.phone,
         email: r.email?.trim() || null,
         leadSource: r.leadSource?.trim() || null,
         assignedUserId: assignments[i] ?? null,
@@ -320,6 +502,8 @@ export async function importContacts(
       created: created.length,
       duplicatesInFile,
       duplicatesExisting,
+      phoneNeedsReview,
+      phoneReviewItems,
       contactIds: created.map((c) => c.id),
     };
   });
@@ -333,12 +517,22 @@ export async function updateContactCore(
     phone?: string | null;
     email?: string | null;
     leadSource?: string | null;
+    /** Only ever passed by the Edit Contact form — every other existing
+     * caller omits this, leaving phone handling completely unchanged. */
+    country?: CountryCode;
   }
 ) {
   const companyId = await contactsRepo.findCompanyIdById(id);
   if (!companyId) throw new UnauthorizedError("Contact not found.");
   await assertCompanyAccess(companyId);
-  return contactsRepo.update(id, input);
+  const phoneToStore = resolvePhoneToStore(input.phone, input.country);
+  return contactsRepo.update(id, {
+    name: input.name,
+    businessName: input.businessName,
+    phone: phoneToStore,
+    email: input.email,
+    leadSource: input.leadSource,
+  });
 }
 
 /** The CRM page's "Classify contact" panel: updates the contact's pipeline

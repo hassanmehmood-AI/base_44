@@ -844,7 +844,12 @@ function ImportMembersPanel({
   const [error, setError] = useState<string | undefined>();
   const [result, setResult] = useState<ImportResultSummary | null>(null);
 
-  const validRows = rows?.filter((r) => r.valid) ?? [];
+  // `row` is computed against the FULL parsed table (1-indexed, header
+  // already excluded by mapTableToContactRows) BEFORE filtering out invalid
+  // rows — same convention as CrmClient's own Import Contacts panel — so a
+  // flagged phone (see handleImport below) can be traced back to its real
+  // position in the uploaded file.
+  const validRows = (rows ?? []).map((r, i) => ({ ...r, row: i + 1 })).filter((r) => r.valid);
   const invalidCount = (rows?.length ?? 0) - validRows.length;
   const truncated = validRows.length > MAX_CONTACTS_IMPORT_ROWS;
 
@@ -911,6 +916,7 @@ function ImportMembersPanel({
       phone: r.phone,
       email: r.email,
       leadSource: r.leadSource,
+      row: r.row,
     }));
     const res = await importCampaignMembersAction(selectedCampaign.id, rowsToSend);
     setImporting(false);
@@ -923,6 +929,8 @@ function ImportMembersPanel({
       created: res.created ?? 0,
       duplicatesInFile: res.duplicatesInFile ?? 0,
       duplicatesExisting: res.duplicatesExisting ?? 0,
+      phoneNeedsReview: res.phoneNeedsReview ?? 0,
+      phoneReviewItems: res.phoneReviewItems ?? [],
     });
     onImported();
   }

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, notExists, exists, or, sql } from "drizzle-orm";
+import { and, desc, eq, ne, inArray, notExists, exists, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { contacts, companies, pipelineStages, users, campaignContacts, campaigns, managerAgentAssignments } from "@/db/schema";
 
@@ -312,6 +312,42 @@ export async function findEmailsAndPhonesByCompanyId(
  * or a leading country code. */
 export async function findIdsAndPhonesByCompanyId(companyId: string): Promise<{ id: string; phone: string | null }[]> {
   return getDb().select({ id: contacts.id, phone: contacts.phone }).from(contacts).where(eq(contacts.companyId, companyId));
+}
+
+/** Candidate set for the manual Add/Edit Contact form's duplicate-phone
+ * warning (see services/contacts.ts's findDuplicatePhoneMatch) — a new,
+ * separate function from findEmailsAndPhonesByCompanyId/
+ * findIdsAndPhonesByCompanyId above rather than reusing either, so CSV
+ * import's and Zadarma's existing duplicate/matching behavior is completely
+ * unaffected by this addition. Carries `name` (neither of the other two
+ * does) so the UI can say "Jane Doe already has this number," not just "a
+ * contact already has this number." `excludeContactId` lets editing a
+ * contact's own unchanged phone never match against itself. */
+export async function findPhoneCandidatesByCompanyId(
+  companyId: string,
+  excludeContactId?: string
+): Promise<{ id: string; name: string; phone: string | null }[]> {
+  const conditions = excludeContactId
+    ? and(eq(contacts.companyId, companyId), ne(contacts.id, excludeContactId))
+    : eq(contacts.companyId, companyId);
+  return getDb().select({ id: contacts.id, name: contacts.name, phone: contacts.phone }).from(contacts).where(conditions);
+}
+
+/** Phase 7 — the email equivalent of findPhoneCandidatesByCompanyId just
+ * above, same reasoning and same deliberate separation from
+ * findEmailsAndPhonesByCompanyId (CSV import's own dedup, left completely
+ * unaffected by this addition): carries `name` so the UI can say "Jane Doe
+ * already has this email," not just "a contact already has this email."
+ * `excludeContactId` lets editing a contact's own unchanged email never
+ * match against itself. */
+export async function findEmailCandidatesByCompanyId(
+  companyId: string,
+  excludeContactId?: string
+): Promise<{ id: string; name: string; email: string | null }[]> {
+  const conditions = excludeContactId
+    ? and(eq(contacts.companyId, companyId), ne(contacts.id, excludeContactId))
+    : eq(contacts.companyId, companyId);
+  return getDb().select({ id: contacts.id, name: contacts.name, email: contacts.email }).from(contacts).where(conditions);
 }
 
 export async function create(data: NewContact, db: ReturnType<typeof getDb> = getDb()): Promise<Contact> {

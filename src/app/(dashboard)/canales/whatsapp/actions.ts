@@ -45,12 +45,25 @@ export async function linkWhatsappConversationToContactAction(conversationId: st
   return { ok: true };
 }
 
+/** Carries a NEW, distinct outcome beyond plain ok/error — "this would
+ * succeed, but a contact with this phone already exists in this company;
+ * create anyway?" (see whatsapp.ts's checkDuplicatePhoneForWhatsappConversation).
+ * Nothing is created yet when this is returned — the UI must resubmit with
+ * confirmDuplicate: true to actually proceed, same "attempt → distinct
+ * reason → explicit confirm → retry" idiom already used by the CRM's own
+ * createContactAction (Phase 3) and Zadarma's ambiguous-failure flows. */
+export type CreateWhatsappContactResult = ActionResult & { contactId?: string; duplicateWarning?: { contactId: string; contactName: string } };
+
 export async function createContactAndLinkWhatsappConversationAction(
   conversationId: string,
-  input: { name: string }
-): Promise<ActionResult & { contactId?: string }> {
+  input: { name: string; confirmDuplicate?: boolean }
+): Promise<CreateWhatsappContactResult> {
   try {
-    const contact = await whatsappService.createContactAndLinkConversation(conversationId, input);
+    if (!input.confirmDuplicate) {
+      const match = await whatsappService.checkDuplicatePhoneForWhatsappConversation(conversationId);
+      if (match) return { duplicateWarning: { contactId: match.id, contactName: match.name } };
+    }
+    const contact = await whatsappService.createContactAndLinkConversation(conversationId, { name: input.name });
     revalidatePath("/canales/whatsapp");
     return { ok: true, contactId: contact.id };
   } catch (e) {

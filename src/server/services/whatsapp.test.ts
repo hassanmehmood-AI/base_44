@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verifyWebhookSecret, mapIncomingMessage, shouldFetchContactAvatar, resolveInitialConversationSubject } from "./whatsapp";
+import { verifyWebhookSecret, mapIncomingMessage, shouldFetchContactAvatar, resolveInitialConversationSubject, buildWhatsappPhoneCandidate } from "./whatsapp";
 
 // Pure-function regression coverage — no database or network call. DB-
 // touching functions (resolveAuthenticatedChannel, processPendingWhapiEvents,
@@ -95,4 +95,26 @@ test("resolveInitialConversationSubject: classification is purely from the chat_
   const sameFromName = "Itzaz khalid";
   assert.equal(resolveInitialConversationSubject("923244373788@s.whatsapp.net", sameFromName), sameFromName);
   assert.equal(resolveInitialConversationSubject("120363426877091849@g.us", sameFromName), null);
+});
+
+// buildWhatsappPhoneCandidate — Phase 6's phone-normalization entry point.
+// A WhatsApp JID's digits are always a complete international number
+// (confirmed live, see whatsappJid.ts), so this must prepend "+" rather
+// than treat the digits as a local/domestic number needing a country hint.
+
+test("buildWhatsappPhoneCandidate: a real personal JID becomes a '+'-prefixed international number", () => {
+  assert.equal(buildWhatsappPhoneCandidate("923244373788@s.whatsapp.net"), "+923244373788");
+});
+
+test("buildWhatsappPhoneCandidate: a group JID never produces a phone candidate", () => {
+  assert.equal(buildWhatsappPhoneCandidate("120363426877091849@g.us"), null);
+});
+
+test("buildWhatsappPhoneCandidate: an unresolvable/malformed JID produces null, never a guess", () => {
+  assert.equal(buildWhatsappPhoneCandidate("not-a-real-id@s.whatsapp.net"), null);
+});
+
+test("buildWhatsappPhoneCandidate: null/undefined never throws, resolves to null", () => {
+  assert.equal(buildWhatsappPhoneCandidate(null), null);
+  assert.equal(buildWhatsappPhoneCandidate(undefined), null);
 });

@@ -67,7 +67,7 @@ export async function reassignCampaignManagerAction(campaignId: string, managerU
 
 export async function importCampaignMembersAction(
   campaignId: string,
-  rows: Array<{ name: string; businessName?: string; phone?: string; email?: string; leadSource?: string }>
+  rows: Array<{ name: string; businessName?: string; phone?: string; email?: string; leadSource?: string; row?: number }>
 ): Promise<ActionResult & Partial<Awaited<ReturnType<typeof campaignsService.importCampaignMembers>>>> {
   if (!campaignId) return { error: "Select a campaign first." };
   if (rows.length === 0) return { error: "No valid rows to import." };

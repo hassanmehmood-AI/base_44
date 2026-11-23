@@ -4,11 +4,15 @@ import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { useLanguage } from "@/context/LanguageContext";
 
+export type ImportPhoneReviewItem = { row: number; phone: string };
+
 export type ImportResultSummary = {
   totalRows: number;
   created: number;
   duplicatesInFile: number;
   duplicatesExisting: number;
+  phoneNeedsReview: number;
+  phoneReviewItems: ImportPhoneReviewItem[];
 };
 
 /** Post-import result screen shared by the CRM contacts import and the
@@ -58,7 +62,29 @@ export function ImportResultSummaryView({
             )}
           </p>
         )}
+        {result.phoneNeedsReview > 0 && (
+          <p>
+            {t(
+              `${result.phoneNeedsReview} contact${result.phoneNeedsReview === 1 ? "" : "s"} imported without a valid phone number — review them manually.`,
+              `${result.phoneNeedsReview} contacto${result.phoneNeedsReview === 1 ? "" : "s"} importado${result.phoneNeedsReview === 1 ? "" : "s"} sin un número de teléfono válido — revísalos manualmente.`
+            )}
+          </p>
+        )}
       </div>
+      {result.phoneReviewItems.length > 0 && (
+        <div className="w-full max-w-sm rounded-lg bg-warning-50 p-3 text-left">
+          <p className="mb-1.5 text-[12px] font-semibold text-warning-700">
+            {t("Rows to review:", "Filas a revisar:")}
+          </p>
+          <ul className="flex flex-col gap-0.5 text-[12px] text-warning-700">
+            {result.phoneReviewItems.map((item) => (
+              <li key={item.row}>
+                {t(`Row ${item.row}: "${item.phone}"`, `Fila ${item.row}: "${item.phone}"`)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <Button onClick={onDone}>{t("Done", "Listo")}</Button>
     </div>
   );

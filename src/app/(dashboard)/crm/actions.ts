@@ -8,6 +8,7 @@ import * as campaignsService from "@/server/services/campaigns";
 import { UnauthorizedError, requireSession } from "@/server/services/authorization";
 import type { ActivityWithAuthor } from "@/server/repositories/activities";
 import type { TaskWithAssignee } from "@/server/repositories/tasks";
+import type { CountryCode } from "@/lib/phone";
 
 export type ActionResult = { error?: string; ok?: true };
 
@@ -87,6 +88,15 @@ export async function completeTaskAction(taskId: string): Promise<ActionResult> 
   return { ok: true };
 }
 
+/** Carries a NEW, distinct outcome beyond the plain ok/error of ActionResult
+ * — "this would succeed, but a contact with this phone already exists in
+ * this company; create/save anyway?" (see lib/phone.ts/contacts.ts's
+ * checkDuplicatePhoneForCompany). Nothing is created/updated yet when this
+ * is returned — the form must resubmit with confirmDuplicate: true to
+ * actually proceed, same "attempt → distinct reason → explicit confirm →
+ * retry" idiom already used for Zadarma's ambiguous-failure flows. */
+export type ContactSaveResult = ActionResult & { duplicateWarning?: { contactId: string; contactName: string } };
+
 export async function createContactAction(input: {
   companyId: string;
   name: string;
@@ -95,23 +105,34 @@ export async function createContactAction(input: {
   email: string;
   leadSource: string;
   pipelineStageId: string;
-}): Promise<ActionResult> {
+  country?: CountryCode;
+  confirmDuplicate?: boolean;
+}): Promise<ContactSaveResult> {
   if (!input.name.trim()) return { error: "Name is required." };
   if (!input.companyId) return { error: "Company is required." };
   if (!input.pipelineStageId) return { error: "Stage is required." };
 
+  const phone = input.phone.trim();
+
   try {
+    if (phone && !input.confirmDuplicate) {
+      const match = await contactsService.checkDuplicatePhoneForCompany(input.companyId, phone, input.country);
+      if (match) return { duplicateWarning: { contactId: match.id, contactName: match.name } };
+    }
+
     await contactsService.createContact({
       companyId: input.companyId,
       name: input.name.trim(),
       businessName: input.businessName.trim() || null,
-      phone: input.phone.trim() || null,
+      phone: phone || null,
       email: input.email.trim() || null,
       leadSource: input.leadSource.trim() || null,
       pipelineStageId: input.pipelineStageId,
+      country: input.country,
     });
   } catch (e) {
     if (e instanceof UnauthorizedError) return { error: "You don't have access to that company." };
+    if (e instanceof Error) return { error: e.message };
     throw e;
   }
 
@@ -121,20 +142,38 @@ export async function createContactAction(input: {
 
 export async function updateContactAction(
   id: string,
-  input: { name: string; businessName: string; phone: string; email: string; leadSource: string }
-): Promise<ActionResult> {
+  input: {
+    companyId: string;
+    name: string;
+    businessName: string;
+    phone: string;
+    email: string;
+    leadSource: string;
+    country?: CountryCode;
+    confirmDuplicate?: boolean;
+  }
+): Promise<ContactSaveResult> {
   if (!input.name.trim()) return { error: "Name is required." };
 
+  const phone = input.phone.trim();
+
   try {
+    if (phone && !input.confirmDuplicate) {
+      const match = await contactsService.checkDuplicatePhoneForCompany(input.companyId, phone, input.country, id);
+      if (match) return { duplicateWarning: { contactId: match.id, contactName: match.name } };
+    }
+
     await contactsService.updateContactCore(id, {
       name: input.name.trim(),
       businessName: input.businessName.trim() || null,
-      phone: input.phone.trim() || null,
+      phone: phone || null,
       email: input.email.trim() || null,
       leadSource: input.leadSource.trim() || null,
+      country: input.country,
     });
   } catch (e) {
     if (e instanceof UnauthorizedError) return { error: "You don't have access to that contact." };
+    if (e instanceof Error) return { error: e.message };
     throw e;
   }
 
@@ -237,7 +276,7 @@ export async function reopenContactAction(contactId: string): Promise<ActionResu
 export async function importContactsAction(
   companyId: string,
   pipelineStageId: string,
-  rows: Array<{ name: string; businessName?: string; phone?: string; email?: string; leadSource?: string }>
+  rows: Array<{ name: string; businessName?: string; phone?: string; email?: string; leadSource?: string; row?: number }>
 ): Promise<ActionResult & Partial<contactsService.ImportContactsResult>> {
   if (!companyId) return { error: "Company is required." };
   if (!pipelineStageId) return { error: "No pipeline stage configured." };

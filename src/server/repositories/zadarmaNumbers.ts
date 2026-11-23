@@ -56,6 +56,18 @@ export async function findAll(): Promise<ZadarmaNumber[]> {
   return getDb().select().from(zadarmaNumbers);
 }
 
+/** Every currently-ACTIVE number across every company — the fallback
+ * candidate set for zadarmaCallEvents.ts's resolveCompanyForDialedNumber
+ * when an exact findActiveByNumber lookup finds nothing (e.g. Zadarma's
+ * webhook sends the DID with a leading "+" while this table stores numbers
+ * without one — confirmed live: zadarma_numbers.number has no "+" prefix).
+ * Small table in practice (one row per company's active number), so
+ * fetching all of them to compare in JS is cheap and avoids a fragile
+ * SQL-level string-normalization expression. */
+export async function findAllActive(): Promise<ZadarmaNumber[]> {
+  return getDb().select().from(zadarmaNumbers).where(eq(zadarmaNumbers.status, "ACTIVE"));
+}
+
 /** The duplicate-paid-purchase guard: INSERT a PENDING placeholder BEFORE
  * any Zadarma order/ call is made. The partial unique index on
  * (companyId WHERE status='PENDING') — see db/schema.ts — means a

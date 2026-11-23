@@ -9,10 +9,13 @@ import type { WhapiChannel } from "@/server/repositories/whapiChannels";
 import * as whapiProvider from "@/server/integrations/whapi";
 import * as avatarCapture from "@/server/services/avatarCapture";
 import * as contactsService from "@/server/services/contacts";
+import * as companiesRepo from "@/server/repositories/companies";
 import { isGroupJid, extractPersonalPhoneNumber } from "@/server/services/whatsappJid";
 import { decryptSecret } from "@/server/crypto/secretBox";
 import { assertCompanyAccess, requireSession, UnauthorizedError } from "@/server/services/authorization";
 import { getAllowedCompaniesForCurrentUser } from "@/server/services/companies";
+import type { CountryCode } from "@/lib/phone";
+import { getDefaultNewLeadStageId } from "@/lib/pipeline";
 
 const CHANNEL = "WHATSAPP";
 
@@ -331,21 +334,70 @@ export async function linkConversationToContact(conversationId: string, contactI
   return conversationsRepo.updateContactId(conversationId, contactId);
 }
 
+/** Phase 6 of centralized phone normalization (see lib/phone.ts). Pure —
+ * no DB, directly testable, same convention as Phase 4/5's
+ * resolveImportRowPhone/matchesContactPhone. A WhatsApp JID's digits are
+ * CONFIRMED (per whatsappJid.ts's own doc comment, backed by real observed
+ * live data) to always be a complete international number (MSISDN) missing
+ * only its leading "+" — never a local/domestic-format number the way a
+ * CSV row or manually-typed number can be. Prepending "+" and normalizing
+ * with NO country hint is therefore the CORRECT approach here, deliberately
+ * unlike Phase 4/5's company-country fallback: applying the company's own
+ * country to a WhatsApp number would be actively wrong (e.g. a Pakistani
+ * WhatsApp number could be silently mis-parsed as a local Spanish one).
+ * Returns null unchanged for anything extractPersonalPhoneNumber itself
+ * already returns null for (a group chat, or an unresolvable JID shape) —
+ * never a guess. */
+export function buildWhatsappPhoneCandidate(jid: string | null | undefined): string | null {
+  const digits = extractPersonalPhoneNumber(jid);
+  return digits ? `+${digits}` : null;
+}
+
+/** The duplicate-phone pre-check for createContactAndLinkConversation below
+ * — a NEW addition reversing that function's previous "deliberately does
+ * NOT add a duplicate-contact check" design (see its own doc comment,
+ * updated below), by explicit product decision. Reuses Phase 3's
+ * checkDuplicatePhoneForCompany exactly as-is: the WhatsApp-derived
+ * candidate already carries its own real country (see
+ * buildWhatsappPhoneCandidate above), so passing this company's configured
+ * country through is a safe no-op for the NEW number (confirmed in Phase 1:
+ * an already-"+"-prefixed number always resolves from its own embedded
+ * country, ignoring any hint) while still correctly helping normalize
+ * EXISTING legacy, local-format candidate contacts for comparison — the
+ * exact same company-country-as-fallback role it already plays in Phase
+ * 4/5. Returns null (no warning) whenever there's nothing to compare — a
+ * group chat, an unresolvable JID, or genuinely no match. */
+export async function checkDuplicatePhoneForWhatsappConversation(conversationId: string): Promise<{ id: string; name: string } | null> {
+  const conversation = await conversationsRepo.findById(conversationId);
+  if (!conversation) throw new UnauthorizedError("Conversation not found.");
+  await assertCompanyAccess(conversation.companyId);
+
+  const candidate = buildWhatsappPhoneCandidate(conversation.externalThreadId);
+  if (!candidate) return null;
+
+  const company = await companiesRepo.findById(conversation.companyId);
+  const companyCountry = (company?.country as CountryCode | null) ?? undefined;
+  return contactsService.checkDuplicatePhoneForCompany(conversation.companyId, candidate, companyCountry);
+}
+
 /** Companion to linkConversationToContact above, for the "no matching
  * contact yet" case — creates a brand-new Contact and links it in one step.
  * Reuses contactsService.createContact as-is (same function the CRM's own
  * "New Contact" button and email.ts's equivalent use), so a WhatsApp-
  * originated contact gets the exact same round-robin auto-assignment and
  * Manager-ownership stamping as any other manually-created contact — no
- * parallel/competing assignment path. Deliberately does NOT add a new
- * duplicate-contact check beyond what createContact already does (none,
- * today — see its own doc comment): the agent reviewing this specific
- * conversation is the one asserting "this is a new contact," exactly
- * mirroring email.ts's identical create-and-link flow, and the "link to
- * existing" option above is offered first in the UI for exactly this
- * reason. The new contact's phone is pre-filled from the conversation's own
- * JID when it's a resolvable personal chat; left blank for a group chat or
- * any unresolvable JID shape. */
+ * parallel/competing assignment path.
+ *
+ * The caller (see canales/whatsapp/actions.ts) is expected to have already
+ * called checkDuplicatePhoneForWhatsappConversation above and gotten either
+ * no match or an explicit human confirmation to proceed anyway — this
+ * function itself does not re-check, same "attempt → distinct reason →
+ * explicit confirm → retry" split already used by the CRM's own
+ * createContactAction. The "link to existing" option in the UI is still
+ * offered first for exactly this reason. The new contact's phone is
+ * pre-filled from the conversation's own JID (normalized to E.164 — see
+ * buildWhatsappPhoneCandidate) when it's a resolvable personal chat; left
+ * null for a group chat or any unresolvable JID shape. */
 export async function createContactAndLinkConversation(conversationId: string, input: { name: string }) {
   const conversation = await conversationsRepo.findById(conversationId);
   if (!conversation) throw new UnauthorizedError("Conversation not found.");
@@ -354,16 +406,16 @@ export async function createContactAndLinkConversation(conversationId: string, i
   if (!input.name.trim()) throw new Error("Name is required.");
 
   const stages = await pipelineStagesRepo.findDefaultPipelineStages();
-  const defaultStage = stages[0];
-  if (!defaultStage) throw new Error("No pipeline stages are configured — contact an administrator.");
+  const defaultStageId = getDefaultNewLeadStageId(stages);
+  if (!defaultStageId) throw new Error("No pipeline stages are configured — contact an administrator.");
 
-  const phone = extractPersonalPhoneNumber(conversation.externalThreadId);
+  const phone = buildWhatsappPhoneCandidate(conversation.externalThreadId);
 
   const contact = await contactsService.createContact({
     companyId: conversation.companyId,
     name: input.name.trim(),
     phone,
-    pipelineStageId: defaultStage.id,
+    pipelineStageId: defaultStageId,
   });
 
   await conversationsRepo.updateContactId(conversationId, contact.id);

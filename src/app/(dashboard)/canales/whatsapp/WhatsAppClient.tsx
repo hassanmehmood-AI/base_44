@@ -535,6 +535,7 @@ function WhatsappLinkPanel({
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | undefined>();
+  const [pendingDuplicate, setPendingDuplicate] = useState<{ contactId: string; contactName: string } | null>(null);
 
   async function handleLink() {
     if (!contactId) return;
@@ -549,17 +550,26 @@ function WhatsappLinkPanel({
     onLinked();
   }
 
-  async function handleCreateAndLink() {
-    if (!newName.trim()) return;
+  async function submitCreateAndLink(confirmDuplicate: boolean) {
     setCreating(true);
     setCreateError(undefined);
-    const result = await createContactAndLinkWhatsappConversationAction(conversation.id, { name: newName.trim() });
+    const result = await createContactAndLinkWhatsappConversationAction(conversation.id, { name: newName.trim(), confirmDuplicate });
     setCreating(false);
+    if (result.duplicateWarning) {
+      setPendingDuplicate(result.duplicateWarning);
+      return;
+    }
+    setPendingDuplicate(null);
     if (result.error) {
       setCreateError(result.error);
       return;
     }
     onLinked();
+  }
+
+  async function handleCreateAndLink() {
+    if (!newName.trim()) return;
+    await submitCreateAndLink(false);
   }
 
   return (
@@ -604,16 +614,41 @@ function WhatsappLinkPanel({
           </Button>
         </div>
       ) : (
-        <div className="flex items-center gap-2">
-          <Input
-            placeholder={t("Full name", "Nombre completo")}
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            className="max-w-xs"
-          />
-          <Button size="sm" variant="outline" disabled={!newName.trim() || creating} onClick={handleCreateAndLink}>
-            {creating ? t("Creating...", "Creando...") : t("Create & link", "Crear y asociar")}
-          </Button>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <Input
+              placeholder={t("Full name", "Nombre completo")}
+              value={newName}
+              onChange={(e) => {
+                setNewName(e.target.value);
+                setPendingDuplicate(null);
+              }}
+              className="max-w-xs"
+            />
+            {!pendingDuplicate && (
+              <Button size="sm" variant="outline" disabled={!newName.trim() || creating} onClick={handleCreateAndLink}>
+                {creating ? t("Creating...", "Creando...") : t("Create & link", "Crear y asociar")}
+              </Button>
+            )}
+          </div>
+          {pendingDuplicate && (
+            <div className="flex flex-col gap-2 rounded-lg bg-warning-100 p-2.5">
+              <p className="text-[12.5px] text-warning-700">
+                {t(
+                  `A contact named "${pendingDuplicate.contactName}" already has this phone number in this company.`,
+                  `Ya existe un contacto llamado "${pendingDuplicate.contactName}" con este número de teléfono en esta empresa.`
+                )}
+              </p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={creating} onClick={() => setPendingDuplicate(null)}>
+                  {t("Cancel", "Cancelar")}
+                </Button>
+                <Button size="sm" disabled={creating} onClick={() => submitCreateAndLink(true)}>
+                  {creating ? t("Creating...", "Creando...") : t("Create anyway", "Crear de todas formas")}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
       {linkError && <p className="mt-2 text-[12.5px] text-danger">{linkError}</p>}

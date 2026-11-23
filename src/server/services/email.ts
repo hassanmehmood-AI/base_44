@@ -18,6 +18,7 @@ import { validateAttachment, MAX_TOTAL_ATTACHMENT_BYTES, formatFileSize } from "
 import type { StoredEmailAttachment } from "@/lib/emailAttachments";
 import * as attachmentStorage from "@/server/integrations/emailAttachmentStorage";
 import { ProviderNotConfiguredError } from "@/server/integrations/errors";
+import { getDefaultNewLeadStageId } from "@/lib/pipeline";
 
 const CHANNEL = "EMAIL";
 
@@ -536,6 +537,25 @@ function findSenderEmailInMessages(messages: messagesRepo.Message[]): string | n
   return null;
 }
 
+/** Phase 7's duplicate-email pre-check for createContactAndLinkConversation
+ * below — a NEW addition, since that function previously had no duplicate
+ * check at all (same gap Phase 6 already closed for WhatsApp, but keyed on
+ * email here since an email conversation carries no phone number at all).
+ * Reuses contactsService.checkDuplicateEmailForCompany exactly as-is.
+ * Returns null (no warning) whenever there's no sender email resolvable
+ * from this conversation's messages yet. */
+export async function checkDuplicateEmailForConversation(conversationId: string): Promise<{ id: string; name: string } | null> {
+  const conversation = await conversationsRepo.findById(conversationId);
+  if (!conversation) throw new UnauthorizedError("Conversation not found.");
+  await assertCompanyAccess(conversation.companyId);
+
+  const messages = await messagesRepo.findByConversationId(conversationId);
+  const senderEmail = findSenderEmailInMessages(messages);
+  if (!senderEmail) return null;
+
+  return contactsService.checkDuplicateEmailForCompany(conversation.companyId, senderEmail);
+}
+
 /** Creates a brand-new CRM contact and links it to this Unassigned
  * conversation in one step — the other half of the manual-review flow
  * (deliberately a separate, explicit, agent-initiated action; see
@@ -544,9 +564,17 @@ function findSenderEmailInMessages(messages: messagesRepo.Message[]): string | n
  * auto-assignment and Manager-ownership stamping any other manually-created
  * contact gets, since from the CRM's perspective this genuinely is a new
  * lead an agent just chose to create, not a side effect of ingestion.
- * Defaults to the shared pipeline's first stage (NUEVO_LEAD by convention —
- * see services/campaigns.ts's identical assumption) so the quick-create
- * form only needs a name. */
+ * Defaults to the shared pipeline's explicit NUEVO_LEAD stage (by key, via
+ * lib/pipeline.ts's getDefaultNewLeadStageId — never "whichever stage
+ * happens to be first by display position," which is Superuser-reorderable
+ * and not a semantic guarantee) so the quick-create form only needs a name.
+ *
+ * The caller (see canales/correo/actions.ts) is expected to have already
+ * called checkDuplicateEmailForConversation above and gotten either no
+ * match or an explicit human confirmation to proceed anyway — this
+ * function itself does not re-check, same "attempt → distinct reason →
+ * explicit confirm → retry" split already used by whatsapp.ts's equivalent
+ * (Phase 6) and the CRM's own createContactAction (Phase 3). */
 export async function createContactAndLinkConversation(conversationId: string, input: { name: string }) {
   const conversation = await conversationsRepo.findById(conversationId);
   if (!conversation) throw new UnauthorizedError("Conversation not found.");
@@ -555,8 +583,8 @@ export async function createContactAndLinkConversation(conversationId: string, i
   if (!input.name.trim()) throw new Error("Name is required.");
 
   const stages = await pipelineStagesRepo.findDefaultPipelineStages();
-  const defaultStage = stages[0];
-  if (!defaultStage) throw new Error("No pipeline stages are configured — contact an administrator.");
+  const defaultStageId = getDefaultNewLeadStageId(stages);
+  if (!defaultStageId) throw new Error("No pipeline stages are configured — contact an administrator.");
 
   const messages = await messagesRepo.findByConversationId(conversationId);
   const senderEmail = findSenderEmailInMessages(messages);
@@ -565,7 +593,7 @@ export async function createContactAndLinkConversation(conversationId: string, i
     companyId: conversation.companyId,
     name: input.name.trim(),
     email: senderEmail,
-    pipelineStageId: defaultStage.id,
+    pipelineStageId: defaultStageId,
   });
 
   await conversationsRepo.updateContactId(conversationId, contact.id);

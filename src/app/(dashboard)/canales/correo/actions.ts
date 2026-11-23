@@ -66,12 +66,25 @@ export async function linkEmailConversationToContactAction(conversationId: strin
   return { ok: true };
 }
 
+/** Carries a NEW, distinct outcome beyond plain ok/error — "this would
+ * succeed, but a contact with this email already exists in this company;
+ * create anyway?" (see email.ts's checkDuplicateEmailForConversation).
+ * Nothing is created yet when this is returned — the UI must resubmit with
+ * confirmDuplicate: true to actually proceed, same "attempt → distinct
+ * reason → explicit confirm → retry" idiom as Phase 6's WhatsApp equivalent
+ * and Phase 3's CRM createContactAction. */
+export type CreateEmailContactResult = ActionResult & { contactId?: string; duplicateWarning?: { contactId: string; contactName: string } };
+
 export async function createContactAndLinkEmailConversationAction(
   conversationId: string,
-  input: { name: string }
-): Promise<ActionResult & { contactId?: string }> {
+  input: { name: string; confirmDuplicate?: boolean }
+): Promise<CreateEmailContactResult> {
   try {
-    const contact = await emailService.createContactAndLinkConversation(conversationId, input);
+    if (!input.confirmDuplicate) {
+      const match = await emailService.checkDuplicateEmailForConversation(conversationId);
+      if (match) return { duplicateWarning: { contactId: match.id, contactName: match.name } };
+    }
+    const contact = await emailService.createContactAndLinkConversation(conversationId, { name: input.name });
     revalidatePath("/canales/correo");
     return { ok: true, contactId: contact.id };
   } catch (e) {

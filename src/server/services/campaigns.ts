@@ -199,7 +199,14 @@ export async function autoAssignCampaignLeads(campaignId: string): Promise<AutoA
  * right below. Director/Superuser unchanged. */
 export async function importCampaignMembers(
   campaignId: string,
-  rows: Array<{ name: string; businessName?: string | null; phone?: string | null; email?: string | null; leadSource?: string | null }>
+  rows: Array<{
+    name: string;
+    businessName?: string | null;
+    phone?: string | null;
+    email?: string | null;
+    leadSource?: string | null;
+    row?: number;
+  }>
 ) {
   const session = await requireSession();
   const companyId = await campaignsRepo.findCompanyIdById(campaignId);
