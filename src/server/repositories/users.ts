@@ -1,6 +1,6 @@
 import { eq, ne, and, inArray } from "drizzle-orm";
 import { getDb } from "@/db";
-import { users, roles, userCompanyAccess, managerAgentAssignments } from "@/db/schema";
+import { users, roles, userCompanyAccess, managerAgentAssignments, managerDirectMessageOptIns } from "@/db/schema";
 import { ROUND_ROBIN_ELIGIBLE_ROLES, type RoleKey, type AgentOnlineStatus } from "@/server/constants";
 
 export type User = typeof users.$inferSelect;
@@ -68,6 +68,17 @@ export async function create(input: {
   roleId: string;
 }): Promise<User> {
   const [row] = await getDb().insert(users).values(input).returning();
+  return row;
+}
+
+/** Same as create, but runs inside an existing transaction — used by the
+ * Manager-creation flow so the new user row, its company/module access, and
+ * its initial campaign assignments all commit or roll back together. */
+export async function createInTx(
+  tx: ReturnType<typeof getDb>,
+  input: { fullName: string; email: string; passwordHash: string; roleId: string }
+): Promise<User> {
+  const [row] = await tx.insert(users).values(input).returning();
   return row;
 }
 
@@ -186,6 +197,30 @@ export async function findEligibleForManagerRoundRobin(
         eq(users.availabilityStatus, "ONLINE")
       )
     )
+    .orderBy(users.id);
+}
+
+/** Non-Campaign Direct Message Round Robin's eligible pool: active
+ * CALL_CENTER_LEAD users, explicitly granted this company
+ * (user_company_access), who have opted in (manager_direct_message_opt_ins).
+ * Deliberately NOT gated on availabilityStatus — unlike Agent Round Robin,
+ * no UI exists for a Manager to ever set this (setMyOnlineStatus is
+ * CALL_CENTER_AGENT-only), so every Manager's value sits permanently at its
+ * OFFLINE default; gating on it here would make every Manager permanently
+ * ineligible. Always re-checks isActive/role/company-access live rather
+ * than trusting the opt-in row alone — same defense-in-depth as
+ * findEligibleForManagerRoundRobin, so a deactivated or reassigned Manager
+ * is never silently still eligible just because their opt-in row wasn't
+ * cleaned up. Takes the db/tx handle explicitly so the caller can run this
+ * inside the same transaction as the cursor lock. */
+export async function findEligibleForManagerDirectMessageRoundRobin(db: ReturnType<typeof getDb>, companyId: string): Promise<{ id: string }[]> {
+  return db
+    .select({ id: users.id })
+    .from(users)
+    .innerJoin(roles, eq(users.roleId, roles.id))
+    .innerJoin(userCompanyAccess, eq(userCompanyAccess.userId, users.id))
+    .innerJoin(managerDirectMessageOptIns, and(eq(managerDirectMessageOptIns.managerUserId, users.id), eq(managerDirectMessageOptIns.companyId, companyId)))
+    .where(and(eq(users.isActive, true), eq(roles.key, "CALL_CENTER_LEAD"), eq(userCompanyAccess.companyId, companyId)))
     .orderBy(users.id);
 }
 

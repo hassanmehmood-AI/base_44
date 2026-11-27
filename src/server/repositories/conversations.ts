@@ -206,14 +206,52 @@ export async function updateContactId(id: string, contactId: string): Promise<Co
   return row;
 }
 
+/** Same as updateContactId, but runs inside an existing transaction — used
+ * by WhatsApp's automatic contact matching/creation so the link and any
+ * conversation-assignment write commit together. */
+export async function updateContactIdInTx(tx: ReturnType<typeof getDb>, id: string, contactId: string): Promise<Conversation> {
+  const [row] = await tx.update(conversations).set({ contactId }).where(eq(conversations.id, id)).returning();
+  return row;
+}
+
+/** Locks this conversation row (SELECT ... FOR UPDATE) inside an existing
+ * transaction — the race-closer for automatic contact matching/creation:
+ * two near-simultaneous processOneEvent calls for the SAME conversation
+ * (e.g. two different staged messages picked up by overlapping workers)
+ * serialize here, so the second one always sees the first's already-written
+ * contactId before deciding whether to auto-link anything. Returns
+ * undefined if the row somehow no longer exists. */
+export async function lockByIdInTx(tx: ReturnType<typeof getDb>, id: string): Promise<Conversation | undefined> {
+  const [row] = await tx.select().from(conversations).where(eq(conversations.id, id)).for("update");
+  return row;
+}
+
 export async function updateAssignee(id: string, assignedUserId: string | null): Promise<Conversation> {
   const [row] = await getDb().update(conversations).set({ assignedUserId }).where(eq(conversations.id, id)).returning();
+  return row;
+}
+
+/** Same as updateAssignee, but runs inside an existing transaction — used by
+ * Non-Campaign Direct Message Round Robin so the conversation's new
+ * assignee and the Manager-pool cursor advance commit together. */
+export async function updateAssigneeInTx(tx: ReturnType<typeof getDb>, id: string, assignedUserId: string | null): Promise<Conversation> {
+  const [row] = await tx.update(conversations).set({ assignedUserId }).where(eq(conversations.id, id)).returning();
   return row;
 }
 
 export async function findCompanyIdById(id: string): Promise<string | undefined> {
   const [row] = await getDb().select({ companyId: conversations.companyId }).from(conversations).where(eq(conversations.id, id)).limit(1);
   return row?.companyId;
+}
+
+/** Reads the conversation's CURRENT assignedUserId inside an existing
+ * transaction — used by Non-Campaign Direct Message Round Robin to re-check
+ * for a race (another path assigning it between link and this call) right
+ * before deciding whether to auto-assign, never trusting a value read
+ * outside the transaction. */
+export async function findAssignedUserIdInTx(tx: ReturnType<typeof getDb>, id: string): Promise<string | null | undefined> {
+  const [row] = await tx.select({ assignedUserId: conversations.assignedUserId }).from(conversations).where(eq(conversations.id, id));
+  return row?.assignedUserId;
 }
 
 export async function create(data: NewConversation): Promise<Conversation> {

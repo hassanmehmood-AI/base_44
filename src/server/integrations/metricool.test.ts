@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getBrand } from "./metricool";
+import { getBrand, mapMetaAdsCampaignRow } from "./metricool";
 
 // Regression coverage for Stage 1's retry/backoff: metricoolFetch must retry
 // transient failures (429/5xx) and give up immediately on anything else, so
@@ -85,4 +85,43 @@ test("metricoolFetch: a non-retryable 4xx fails immediately with no retries", as
   } finally {
     mock.restore();
   }
+});
+
+// mapMetaAdsCampaignRow — pure logic, no network. These field-name guesses
+// are UNVERIFIED against a real non-empty Metricool response (the account
+// tested against this feature had zero ad activity) — see
+// listMetaAdsCampaigns's own doc comment. These tests lock in the documented
+// fallback behavior, not a confirmed-correct real-world shape.
+
+test("mapMetaAdsCampaignRow: recognizes camelCase field names", () => {
+  assert.deepEqual(mapMetaAdsCampaignRow({ campaignId: "123", campaignName: "Spring Promo" }), { id: "123", name: "Spring Promo" });
+});
+
+test("mapMetaAdsCampaignRow: recognizes snake_case field names", () => {
+  assert.deepEqual(mapMetaAdsCampaignRow({ campaign_id: "456", campaign_name: "SEO Push" }), { id: "456", name: "SEO Push" });
+});
+
+test("mapMetaAdsCampaignRow: recognizes plain 'id'/'name' field names", () => {
+  assert.deepEqual(mapMetaAdsCampaignRow({ id: "789", name: "Web Dev Launch" }), { id: "789", name: "Web Dev Launch" });
+});
+
+test("mapMetaAdsCampaignRow: a missing/blank name falls back to the id, never a blank label", () => {
+  assert.deepEqual(mapMetaAdsCampaignRow({ id: "999" }), { id: "999", name: "999" });
+  assert.deepEqual(mapMetaAdsCampaignRow({ id: "999", name: "   " }), { id: "999", name: "999" });
+});
+
+test("mapMetaAdsCampaignRow: a row with no recognizable id field returns null, never a guess", () => {
+  assert.equal(mapMetaAdsCampaignRow({ spend: 42, clicks: 10 }), null);
+});
+
+test("mapMetaAdsCampaignRow: a non-object row (string, number, null) returns null, never throws", () => {
+  assert.equal(mapMetaAdsCampaignRow("not an object"), null);
+  assert.equal(mapMetaAdsCampaignRow(42), null);
+  assert.equal(mapMetaAdsCampaignRow(null), null);
+  assert.equal(mapMetaAdsCampaignRow(undefined), null);
+});
+
+test("mapMetaAdsCampaignRow: an empty-string id is treated as unrecognized, not a valid (empty) campaign", () => {
+  assert.equal(mapMetaAdsCampaignRow({ id: "" }), null);
+  assert.equal(mapMetaAdsCampaignRow({ id: "   " }), null);
 });

@@ -9,6 +9,7 @@ import * as pipelineStagesRepo from "@/server/repositories/pipelineStages";
 import * as companyEmailAccountsRepo from "@/server/repositories/companyEmailAccounts";
 import * as companiesService from "@/server/services/companies";
 import * as contactsService from "@/server/services/contacts";
+import * as managerDirectMessageRoundRobinService from "@/server/services/managerDirectMessageRoundRobin";
 import * as emailOnboardingService from "@/server/services/emailOnboarding";
 import { assertCompanyAccess, requireSession, UnauthorizedError } from "@/server/services/authorization";
 import * as emailProvider from "@/server/integrations/email";
@@ -597,5 +598,13 @@ export async function createContactAndLinkConversation(conversationId: string, i
   });
 
   await conversationsRepo.updateContactId(conversationId, contact.id);
+
+  // Non-Campaign Direct Message Round Robin: this moment structurally
+  // guarantees "non-campaign" (a freshly created contact is never linked
+  // into campaign_contacts) — see tryAssignNonCampaignConversation's own
+  // doc comment. Best-effort, never blocks/fails the contact creation that
+  // already succeeded above.
+  await managerDirectMessageRoundRobinService.tryAssignNonCampaignConversation(conversationId, conversation.companyId);
+
   return contact;
 }

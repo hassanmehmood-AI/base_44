@@ -12,16 +12,72 @@ import * as contactsService from "@/server/services/contacts";
 import { assertCompanyAccess, assertDirectorOrSuperuser, requireSession, UnauthorizedError } from "@/server/services/authorization";
 import { OPPORTUNITY_STAGE_KEYS, CUSTOMER_STAGE_KEYS, type Stage } from "@/lib/pipeline";
 import type { CampaignStatus } from "@/server/constants";
+import { getDb } from "@/db";
+import { validateCampaignsBelongToCompany } from "@/lib/campaignAssignment";
 
 /** Validates that managerUserId actually holds CALL_CENTER_LEAD and has
  * access to companyId — shared by createCampaign (initial assignment) and
  * reassignCampaignManager (later reassignment), so a campaign's manager can
- * never be set to a user who isn't actually a manager of that company. */
-async function assertValidManager(managerUserId: string, companyId: string) {
+ * never be set to a user who isn't actually a manager of that company.
+ * Exported so metaAdsCampaigns.ts's completely separate assignment system
+ * reuses the exact same manager-validity rule, never a parallel copy. */
+export async function assertValidManager(managerUserId: string, companyId: string) {
   const manager = await usersRepo.findById(managerUserId);
   if (!manager || manager.roleKey !== "CALL_CENTER_LEAD") throw new Error("Campaign manager must be a Call Center Manager.");
   const managerCompanyIds = await accessRepo.findCompanyIdsForUser(managerUserId);
   if (!managerCompanyIds.includes(companyId)) throw new Error("That manager does not have access to this company.");
+}
+
+/** Campaign picker for Manager creation/assignment flows (Configuración) —
+ * Director (own company) / Superuser only, same boundary as
+ * reassignCampaignManager, since this is purely a building block for that
+ * same admin surface. Returns every campaign in the company regardless of
+ * current owner (including unowned and campaigns owned by a DIFFERENT
+ * manager) — the caller's UI is responsible for surfacing the current
+ * ownerName so a Director can see "this would reassign it" before
+ * confirming, never for filtering already-owned campaigns out. */
+export async function listCampaignsForCompanyScoped(companyId: string) {
+  await assertDirectorOrSuperuser(companyId);
+  return campaignsRepo.findManyByCompanyIds([companyId]);
+}
+
+/** The Manager Campaigns panel's data source — every campaign this specific
+ * manager currently owns, within one company. Same boundary as
+ * reassignCampaignManager (Director of that company, or Superuser) since
+ * this is the read side of the same admin surface, not something a Manager
+ * calls about themselves (that's listCampaignsForCurrentUser instead). */
+export async function getCampaignsForManager(managerUserId: string, companyId: string) {
+  await assertDirectorOrSuperuser(companyId);
+  return campaignsRepo.findManyByCompanyIdsAndOwner([companyId], managerUserId);
+}
+
+/** Validates and assigns a batch of campaigns to a brand-new Manager, inside
+ * an already-open transaction (`tx`) — called by usersService.createUser
+ * right after the new user row is inserted, so an invalid campaign id rolls
+ * back the entire Manager creation rather than leaving a user with no
+ * company/module access, or a user with only SOME of the requested campaigns
+ * assigned. Deliberately re-validates every id against `companyId` here, even
+ * though the UI's picker is already scoped to the same company — the same
+ * "never trust the client" defense-in-depth already used throughout this
+ * module (see listContactsForCrm's doc comment). Caller order matters: this
+ * must run AFTER managerUserId's user row exists in the same transaction
+ * (updateOwnerInTx's FK reference needs it to already be visible to `tx`). */
+export async function assignCampaignsToManagerInTx(
+  tx: ReturnType<typeof getDb>,
+  companyId: string,
+  managerUserId: string,
+  campaignIds: string[]
+): Promise<void> {
+  if (campaignIds.length === 0) return;
+
+  const uniqueIds = [...new Set(campaignIds)];
+  const found = await campaignsRepo.findManyByIdsInTx(tx, uniqueIds);
+  const validation = validateCampaignsBelongToCompany(found, uniqueIds, companyId);
+  if (!validation.ok) throw new Error(validation.message);
+
+  for (const id of uniqueIds) {
+    await campaignsRepo.updateOwnerInTx(tx, id, managerUserId);
+  }
 }
 
 /** Director/Superuser see every campaign in their allowed companies

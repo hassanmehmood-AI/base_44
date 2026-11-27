@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verifyWebhookSecret, mapIncomingMessage, shouldFetchContactAvatar, resolveInitialConversationSubject, buildWhatsappPhoneCandidate } from "./whatsapp";
+import {
+  verifyWebhookSecret,
+  mapIncomingMessage,
+  shouldFetchContactAvatar,
+  resolveInitialConversationSubject,
+  buildWhatsappPhoneCandidate,
+  decideConversationRouting,
+} from "./whatsapp";
 
 // Pure-function regression coverage — no database or network call. DB-
 // touching functions (resolveAuthenticatedChannel, processPendingWhapiEvents,
@@ -117,4 +124,43 @@ test("buildWhatsappPhoneCandidate: an unresolvable/malformed JID produces null, 
 test("buildWhatsappPhoneCandidate: null/undefined never throws, resolves to null", () => {
   assert.equal(buildWhatsappPhoneCandidate(null), null);
   assert.equal(buildWhatsappPhoneCandidate(undefined), null);
+});
+
+// decideConversationRouting — the automatic-match-or-create feature's pure
+// routing decision tree. No database or network call.
+
+test("decideConversationRouting: a matched contact already assigned to someone routes the conversation to that SAME person", () => {
+  assert.deepEqual(
+    decideConversationRouting({ isNewContact: false, matchedAssignedUserId: "agent-1", campaignOwnerId: "manager-1" }),
+    { action: "assign", userId: "agent-1" }
+  );
+});
+
+test("decideConversationRouting: a matched, unassigned contact linked to a campaign routes to that campaign's owning Manager", () => {
+  assert.deepEqual(
+    decideConversationRouting({ isNewContact: false, matchedAssignedUserId: null, campaignOwnerId: "manager-1" }),
+    { action: "assign", userId: "manager-1" }
+  );
+});
+
+test("decideConversationRouting: a matched, unassigned contact with no campaign owner is genuinely ambiguous — left Unassigned, never defaulted to Manager Round Robin", () => {
+  assert.deepEqual(
+    decideConversationRouting({ isNewContact: false, matchedAssignedUserId: null, campaignOwnerId: null }),
+    { action: "leave_unassigned" }
+  );
+  assert.deepEqual(
+    decideConversationRouting({ isNewContact: false, matchedAssignedUserId: null, campaignOwnerId: undefined }),
+    { action: "leave_unassigned" }
+  );
+});
+
+test("decideConversationRouting: a brand-new contact always leaves routing to the caller's Manager Round Robin fallback, never direct-assigns here", () => {
+  // isNewContact: true means campaignOwnerId was never even queried by the
+  // caller (always undefined in practice) — this must still resolve to
+  // leave_unassigned regardless, since a brand-new contact can never be
+  // campaign-linked by construction.
+  assert.deepEqual(
+    decideConversationRouting({ isNewContact: true, matchedAssignedUserId: null, campaignOwnerId: undefined }),
+    { action: "leave_unassigned" }
+  );
 });

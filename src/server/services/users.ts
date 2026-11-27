@@ -3,6 +3,12 @@ import * as usersRepo from "@/server/repositories/users";
 import * as accessRepo from "@/server/repositories/access";
 import * as companiesRepo from "@/server/repositories/companies";
 import * as managerAgentRepo from "@/server/repositories/managerAgentAssignments";
+import * as campaignsService from "@/server/services/campaigns";
+import * as metaAdsCampaignsService from "@/server/services/metaAdsCampaigns";
+import * as managerDirectMessagesService from "@/server/services/managerDirectMessages";
+import * as managerDirectMessageOptInsRepo from "@/server/repositories/managerDirectMessageOptIns";
+import { withTransaction } from "@/server/repositories/contacts";
+import { validateManagerCompanySelection } from "@/lib/campaignAssignment";
 import { assertCompanyAccess, requireSession, UnauthorizedError } from "@/server/services/authorization";
 import {
   DEFAULT_MODULES_BY_ROLE,
@@ -368,6 +374,12 @@ export async function updateUserRole(userId: string, newRoleKey: RoleKey): Promi
   }
   if (user.roleKey === "CALL_CENTER_LEAD" && newRoleKey !== "CALL_CENTER_LEAD") {
     await managerAgentRepo.removeAllAssignmentsForManager(userId);
+    // Non-Campaign Direct Message Round Robin: same cleanup reasoning —
+    // this opt-in only means anything while the user still holds
+    // CALL_CENTER_LEAD. Belt-and-suspenders only: the eligibility query
+    // itself already re-checks the role live, so a missed cleanup here
+    // could never silently make a demoted user eligible again.
+    await managerDirectMessageOptInsRepo.removeAllForManager(userId);
   }
 }
 
@@ -377,9 +389,68 @@ export type CreateUserInput = {
   password: string;
   roleKey: RoleKey;
   // Ignored for SUPERUSER — that role has implicit access to every company/module (see authorization.ts).
+  // Also ignored for CALL_CENTER_LEAD — a Manager's company is resolved from
+  // `companyId` below instead (see resolveManagerCompanyId's doc comment for why).
   companyIds: string[];
   modules: ModuleKey[];
+  // CALL_CENTER_LEAD (Manager) creation only: the single company this
+  // Manager is being created for, and the campaigns (within that same
+  // company) to assign them as owner of. Ignored for every other roleKey.
+  companyId?: string;
+  // Section A: Manual Lead Campaigns — internal CRM campaigns.ownerId.
+  campaignIds?: string[];
+  // Section B: Meta Ads Campaigns (via Metricool) — a COMPLETELY SEPARATE
+  // assignment system (meta_ads_campaign_assignments), never mixed with
+  // campaignIds above. `id` is Meta's own external campaign id (opaque
+  // string, never a CRM uuid); `name` is only ever used as a hint for
+  // validateMetaAdsCampaignsForCompany to re-fetch and confirm against —
+  // the live name it finds is what's actually stored, never this one.
+  metaAdsCampaigns?: { id: string; name: string }[];
+  // Non-Campaign Direct Message Round Robin opt-in — a THIRD, completely
+  // independent toggle from Section A/B above (separate table, no shared
+  // state). Ignored for every role except CALL_CENTER_LEAD.
+  directMessageOptIn?: boolean;
 };
+
+/** Resolves the single company a new Manager (CALL_CENTER_LEAD) is created
+ * for. Deliberately NOT resolveCreateUserCompanyIds's "every one of the
+ * creator's companies" behavior (used for every other creatable role): a
+ * Manager's campaigns.ownerId is scoped to exactly one company, so granting
+ * a brand-new Manager access to a multi-company Director's OTHER companies
+ * too would silently let that Manager see/own campaigns nobody intended them
+ * to manage. This is the one, explicit fix the multi-company review called
+ * for — scoped only to CALL_CENTER_LEAD creation, so Agent creation and
+ * every other existing path is completely unchanged.
+ *
+ *  - Director: companyId must be one of the Director's OWN companyIds — the
+ *    client's value is only ever an index into that real, session-derived
+ *    set, never trusted standalone.
+ *  - Superuser: companyId must be a real, existing company, looked up by id
+ *    (not merely assumed well-formed because it parses as a uuid).
+ *  - Every other creator role: never reaches here — resolveCreateUserCompanyIds
+ *    already rejects a CALL_CENTER_LEAD target for any creator who isn't a
+ *    Director or Superuser before this function is ever called. */
+async function resolveManagerCompanyId(
+  session: Awaited<ReturnType<typeof requireSession>>,
+  requestedCompanyId: string | undefined
+): Promise<string> {
+  // DIRECTOR branch is fully covered by this pure check — see
+  // validateManagerCompanySelection's own tests. SUPERUSER additionally
+  // needs the real DB existence check below, which can't be expressed
+  // without a DB call.
+  const roleKey = session.user.roleKey === "DIRECTOR" ? "DIRECTOR" : "SUPERUSER";
+  const validation = validateManagerCompanySelection(roleKey, session.user.companyIds, requestedCompanyId);
+  if (!validation.ok) {
+    throw roleKey === "DIRECTOR" ? new UnauthorizedError(validation.message) : new Error(validation.message);
+  }
+
+  if (roleKey === "SUPERUSER") {
+    const company = await companiesRepo.findById(validation.companyId);
+    if (!company) throw new Error("Unknown company.");
+  }
+
+  return validation.companyId;
+}
 
 /** Who may create which role, and for which company — the server-side
  * matrix (never trust the client's roleKey/companyIds for a non-Superuser
@@ -398,8 +469,14 @@ export type CreateUserInput = {
  * themselves (manager_agent_assignments), so the agent is immediately
  * usable for assignment -- this is exactly the missing step that silently
  * broke Mazhar's setup earlier (an agent created but never linked to a
- * manager, invisible to the manager-scoped Assign Agent dropdown). */
-function resolveCreateUserCompanyIds(session: Awaited<ReturnType<typeof requireSession>>, requestedRoleKey: RoleKey): string[] {
+ * manager, invisible to the manager-scoped Assign Agent dropdown).
+ *
+ * Exported only so tests can exercise it directly (no session/DB mocking
+ * framework in this repo — same idiom as zadarmaWebrtcAuth's
+ * resolveFullSipLogin export) — confirms Manager Campaign Assignment's
+ * CALL_CENTER_LEAD-only changes left every other role's company resolution
+ * completely unchanged. */
+export function resolveCreateUserCompanyIds(session: Awaited<ReturnType<typeof requireSession>>, requestedRoleKey: RoleKey): string[] {
   const creatorRole = session.user.roleKey;
 
   if (creatorRole === "SUPERUSER") return []; // validated/looked-up below, from input.companyIds
@@ -441,6 +518,44 @@ export async function createUser(input: CreateUserInput) {
   if (!roleId) throw new Error("Unknown role.");
 
   const passwordHash = await hash(input.password, 12);
+
+  // Manager (CALL_CENTER_LEAD) creation: a single, explicit company (see
+  // resolveManagerCompanyId) plus optional campaign assignments, all inside
+  // one transaction — an invalid companyId/campaignId rolls back the whole
+  // creation instead of leaving a user row with no access or only some of
+  // the requested campaigns assigned. Every other role keeps the exact
+  // unchanged path below (resolveCreateUserCompanyIds' "all of the
+  // Director's companies" behavior is untouched for CALL_CENTER_AGENT etc).
+  if (input.roleKey === "CALL_CENTER_LEAD") {
+    const companyId = await resolveManagerCompanyId(session, input.companyId);
+    const campaignIds = input.campaignIds ?? [];
+
+    // Section B's live Metricool validation happens HERE, before any
+    // transaction opens — an external network call has no business holding
+    // a Postgres transaction open (see validateMetaAdsCampaignsForCompany's
+    // doc comment). The validated result uses Metricool's own live campaign
+    // names, never whatever the client claimed.
+    const validatedMetaAdsCampaigns = await metaAdsCampaignsService.validateMetaAdsCampaignsForCompany(
+      companyId,
+      input.metaAdsCampaigns ?? []
+    );
+
+    return withTransaction(async (tx) => {
+      const user = await usersRepo.createInTx(tx, { fullName, email, passwordHash, roleId });
+      await accessRepo.grantCompanyAccessInTx(tx, user.id, [companyId]);
+      await accessRepo.grantModuleAccessInTx(tx, user.id, input.modules);
+      // Section A (Manual Lead Campaigns) and Section B (Meta Ads Campaigns)
+      // are written to two completely separate tables here — neither call
+      // ever touches the other's storage, by construction.
+      await campaignsService.assignCampaignsToManagerInTx(tx, companyId, user.id, campaignIds);
+      await metaAdsCampaignsService.assignMetaAdsCampaignsToManagerInTx(tx, companyId, user.id, validatedMetaAdsCampaigns, session.user.id);
+      if (input.directMessageOptIn) {
+        await managerDirectMessagesService.optInInTx(tx, user.id, companyId, session.user.id);
+      }
+      return user;
+    });
+  }
+
   const user = await usersRepo.create({ fullName, email, passwordHash, roleId });
 
   if (input.roleKey !== "SUPERUSER") {

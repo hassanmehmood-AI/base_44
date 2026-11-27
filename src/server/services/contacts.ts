@@ -557,6 +557,13 @@ export async function classifyContact(
   if (!existing) throw new UnauthorizedError("Contact not found.");
   const companyId = existing.companyId;
   await assertCompanyAccess(companyId);
+  // Manager-Based Team Isolation — same gap-closing check as assignContact's
+  // own doc comment: confirms the caller can touch THIS contact at all
+  // before assertManagerCanAssign below even considers the new assignee.
+  if (session.user.roleKey === "CALL_CENTER_LEAD") {
+    const owned = await contactsRepo.isInManagerScope(id, session.user.id);
+    if (!owned) throw new UnauthorizedError("You don't have access to that contact.");
+  }
   await assertManagerCanAssign(session, input.assignedUserId, companyId, existing.assignedUserId);
   await assertAssignableUser(input.assignedUserId);
 
@@ -658,13 +665,26 @@ export async function reopenContact(id: string) {
 
 /** Quick standalone "reassign this contact" action — lighter than
  * classifyContact() for when you just want to change the owner without
- * logging a full interaction (channel/stage/notes). */
+ * logging a full interaction (channel/stage/notes).
+ *
+ * Manager-Based Team Isolation, closing a real gap: assertManagerCanAssign
+ * below only validates the NEW assignee is on the caller's own team — it
+ * never confirmed the caller was even allowed to touch this EXISTING
+ * contact in the first place. getContact() already enforces this via
+ * isInManagerScope for reads; this is the identical check for the write
+ * path, so a Manager can't reassign another Manager's campaign lead to
+ * their own team by calling this action directly with a tampered id, even
+ * though the UI never shows them that id to begin with. */
 export async function assignContact(id: string, assignedUserId: string | null) {
   const session = await requireSession();
   const existing = await contactsRepo.findById(id);
   if (!existing) throw new UnauthorizedError("Contact not found.");
   const companyId = existing.companyId;
   await assertCompanyAccess(companyId);
+  if (session.user.roleKey === "CALL_CENTER_LEAD") {
+    const owned = await contactsRepo.isInManagerScope(id, session.user.id);
+    if (!owned) throw new UnauthorizedError("You don't have access to that contact.");
+  }
   await assertManagerCanAssign(session, assignedUserId, companyId, existing.assignedUserId);
   await assertAssignableUser(assignedUserId);
 

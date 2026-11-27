@@ -9,6 +9,8 @@ import type { WhapiChannel } from "@/server/repositories/whapiChannels";
 import * as whapiProvider from "@/server/integrations/whapi";
 import * as avatarCapture from "@/server/services/avatarCapture";
 import * as contactsService from "@/server/services/contacts";
+import * as managerDirectMessageRoundRobinService from "@/server/services/managerDirectMessageRoundRobin";
+import * as campaignContactsRepo from "@/server/repositories/campaignContacts";
 import * as companiesRepo from "@/server/repositories/companies";
 import { isGroupJid, extractPersonalPhoneNumber } from "@/server/services/whatsappJid";
 import { decryptSecret } from "@/server/crypto/secretBox";
@@ -245,6 +247,159 @@ async function maybeEnrichConversationIdentity(
   }
 }
 
+/** Automatic contact match-or-create for a brand-new inbound WhatsApp
+ * conversation — removes the manual "Create Contact" click as a
+ * requirement, while keeping that button working unchanged as the fallback
+ * for whatever this can't confidently resolve (no valid phone, pipeline not
+ * configured, or any unexpected failure — all caught and logged, never
+ * thrown, so a problem here can never affect the message that already
+ * committed in processOneEvent).
+ *
+ * Concurrency: locks the conversation row (conversationsRepo.lockByIdInTx)
+ * before deciding anything, and re-checks contactId after acquiring that
+ * lock — closes the race between two near-simultaneous processOneEvent
+ * calls for the SAME conversation. This is in addition to, not a
+ * replacement for, whapiInboundEventsRepo.claim's existing guarantee that a
+ * single staged message is only ever processed once.
+ *
+ * Exclusions (requirement: groups, system messages, invalid senders):
+ *  - Groups: isGroupJid(chat_id) — never auto-linked, same boundary already
+ *    used for subject/avatar handling.
+ *  - Invalid sender: buildWhatsappPhoneCandidate returning null (malformed
+ *    JID) — nothing reliable to match or dedupe against, so this is left
+ *    for the manual fallback rather than creating an unmatchable contact.
+ *  - Non-text/system message types: handled by the caller only ever
+ *    invoking this for direction === "INBOUND" (never our own echo) —
+ *    Whapi's exact "system event" shapes are not independently confirmed
+ *    beyond that, flagged in this feature's own investigation.
+ *
+ * Contact creation explicitly passes assignedUserId: null (never undefined)
+ * — this is what skips contactsService.createContact's company-wide Agent
+ * Round Robin entirely, per the explicit requirement; this function
+ * doesn't even call createContact (which requires a session this webhook
+ * context doesn't have) — it inserts via contactsRepo.create directly,
+ * same "no session exists here" pattern as social.ts's ingestInboundMessage.
+ *
+ * Conversation routing (independent of the contact's own assignedUserId
+ * write): preserves campaign-based team isolation by routing to whoever
+ * already owns the matched contact (its assignedUserId, if any — covers
+ * both manually-assigned and campaign-auto-assigned leads identically), then
+ * to that contact's campaign-owning Manager if the lead itself is still
+ * unassigned, and only for a genuinely brand-new (just-created) contact —
+ * which, like the Direct Message Round Robin feature, is non-campaign by
+ * construction — falls through to the opted-in Manager Round Robin. Never
+ * reassigns an existing contact's assignedUserId; never overwrites the
+ * conversation's own assignee if one is somehow already set. */
+async function tryAutoLinkContact(channel: WhapiChannel, conversation: conversationsRepo.Conversation, message: IncomingWhapiMessage): Promise<void> {
+  if (conversation.contactId) return;
+  if (isGroupJid(message.chat_id)) return;
+  const phone = buildWhatsappPhoneCandidate(message.chat_id);
+  if (!phone) return;
+
+  try {
+    await contactsRepo.withTransaction(async (tx) => {
+      const locked = await conversationsRepo.lockByIdInTx(tx, conversation.id);
+      if (!locked || locked.contactId) return; // already linked by a concurrent call
+
+      const company = await companiesRepo.findById(channel.companyId);
+      const companyCountry = (company?.country as CountryCode | null) ?? undefined;
+
+      const candidates = await contactsRepo.findPhoneCandidatesByCompanyId(channel.companyId);
+      const match = contactsService.findDuplicatePhoneMatch(phone, candidates, companyCountry);
+
+      let contactId: string;
+      let isNewContact: boolean;
+      let matchedAssignedUserId: string | null = null;
+
+      if (match) {
+        contactId = match.id;
+        isNewContact = false;
+        const fullMatch = await contactsRepo.findById(match.id);
+        matchedAssignedUserId = fullMatch?.assignedUserId ?? null;
+      } else {
+        const stages = await pipelineStagesRepo.findDefaultPipelineStages();
+        const defaultStageId = getDefaultNewLeadStageId(stages);
+        if (!defaultStageId) return; // not configured — leave for the manual fallback
+
+        const created = await contactsRepo.create(
+          {
+            companyId: channel.companyId,
+            name: message.from_name?.trim() || phone,
+            phone,
+            pipelineStageId: defaultStageId,
+            // Never undefined — this is what skips company-wide Agent Round
+            // Robin entirely (see this function's own doc comment).
+            assignedUserId: null,
+            managerId: null,
+          },
+          tx
+        );
+        contactId = created.id;
+        isNewContact = true;
+      }
+
+      await conversationsRepo.updateContactIdInTx(tx, conversation.id, contactId);
+
+      // Only queried when it could actually matter (never for a brand-new
+      // contact, which can't be campaign-linked by construction) — see
+      // decideConversationRouting's own doc comment for the full decision
+      // tree this feeds into.
+      const campaignOwnerId =
+        !isNewContact && !matchedAssignedUserId ? await campaignContactsRepo.findCampaignOwnerIdByContactId(contactId) : undefined;
+      const decision = decideConversationRouting({ isNewContact, matchedAssignedUserId, campaignOwnerId });
+
+      if (decision.action === "assign") {
+        await conversationsRepo.updateAssigneeInTx(tx, conversation.id, decision.userId);
+        return;
+      }
+      if (isNewContact) {
+        // Brand-new contact — never linked into any campaign by
+        // construction, so this is confidently non-campaign: Manager
+        // Direct Message Round Robin (opted-in Managers only; leaves it
+        // Unassigned if none).
+        const result = await managerDirectMessageRoundRobinService.assignConversationToEligibleManager(tx, channel.companyId, null);
+        if (result.assigned) {
+          await conversationsRepo.updateAssigneeInTx(tx, conversation.id, result.managerId);
+        }
+      }
+      // Else: existing contact, unassigned, no campaign owner — ambiguous,
+      // left for manual review, exactly as decideConversationRouting says.
+    });
+  } catch (e) {
+    console.error(`[whatsapp auto-link] failed for conversation ${conversation.id}:`, e instanceof Error ? e.message : e);
+  }
+}
+
+/** Pure decision tree for WhatsApp's automatic conversation routing —
+ * exported so tests can exercise every branch directly without a database
+ * (same idiom as this file's mapIncomingMessage/shouldFetchContactAvatar).
+ *
+ *  - A matched contact that's already assigned to someone: route the
+ *    conversation to that SAME person — covers both a manually-assigned
+ *    lead and a campaign-auto-assigned one identically, since both already
+ *    recorded the real owner on the contact itself. Never touches the
+ *    contact's own assignedUserId.
+ *  - A matched contact that's unassigned but linked to a campaign with an
+ *    owning Manager: route to that Manager — "confidently identified
+ *    campaign inquiry," per the requirement, without ever guessing.
+ *  - A matched contact that's unassigned with no campaign owner: genuinely
+ *    ambiguous — left Unassigned for manual review, never defaulted to
+ *    Manager Round Robin (that pool is reserved for confirmed non-campaign
+ *    conversations only).
+ *  - A brand-new contact (isNewContact: true): never linked into any
+ *    campaign by construction (see campaignContactsRepo.findCampaignOwnerIdByContactId's
+ *    own doc comment), so this is confidently non-campaign — the caller
+ *    falls through to Manager Direct Message Round Robin. */
+export function decideConversationRouting(input: {
+  isNewContact: boolean;
+  matchedAssignedUserId: string | null;
+  campaignOwnerId: string | null | undefined;
+}): { action: "assign"; userId: string } | { action: "leave_unassigned" } {
+  if (input.matchedAssignedUserId) return { action: "assign", userId: input.matchedAssignedUserId };
+  if (!input.isNewContact && input.campaignOwnerId) return { action: "assign", userId: input.campaignOwnerId };
+  return { action: "leave_unassigned" };
+}
+
 async function processOneEvent(event: whapiInboundEventsRepo.WhapiInboundEvent): Promise<void> {
   const channel = await whapiChannelsRepo.findById(event.whapiChannelId);
   if (!channel) throw new Error(`whapi_channels row ${event.whapiChannelId} no longer exists.`);
@@ -280,6 +435,15 @@ async function processOneEvent(event: whapiInboundEventsRepo.WhapiInboundEvent):
   // Realtime push is the existing, channel-agnostic Postgres trigger
   // (0009_notify_new_message.sql fires on every messages insert) — nothing
   // new is needed here for the WebSocket side; see useWhatsappRealtime.ts.
+
+  // Automatic contact match-or-create — only for a genuine customer message
+  // (never our own OUTBOUND echo), strictly after the message above has
+  // already committed, same "a non-critical step can never affect message
+  // delivery" ordering as the avatar fetch below. See
+  // tryAutoLinkContact's own doc comment for the full design.
+  if (direction === "INBOUND") {
+    await tryAutoLinkContact(channel, conversation, message);
+  }
 
   // Identity/avatar fetch+queue happens strictly AFTER the message above
   // has already committed — see maybeEnrichConversationIdentity's doc
@@ -419,6 +583,14 @@ export async function createContactAndLinkConversation(conversationId: string, i
   });
 
   await conversationsRepo.updateContactId(conversationId, contact.id);
+
+  // Non-Campaign Direct Message Round Robin: this moment structurally
+  // guarantees "non-campaign" (a freshly created contact is never linked
+  // into campaign_contacts) — see tryAssignNonCampaignConversation's own
+  // doc comment. Best-effort, never blocks/fails the contact creation that
+  // already succeeded above.
+  await managerDirectMessageRoundRobinService.tryAssignNonCampaignConversation(conversationId, conversation.companyId);
+
   return contact;
 }
 

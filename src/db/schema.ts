@@ -121,6 +121,44 @@ export const managerAgentAssignments = pgTable("manager_agent_assignments", {
   index("manager_agent_assignments_manager_idx").on(t.managerUserId),
 ]);
 
+/** Non-Campaign Direct Message Round Robin — "row exists = opted in", same
+ * convention as managerAgentAssignments above (never a boolean column on a
+ * generic table like user_company_access, which is shared by every role and
+ * shouldn't carry Manager-specific semantics). Company-scoped by
+ * construction: a Manager with access to two companies opts in
+ * independently per company, matching requirement #2/#7.
+ *
+ * Deliberately NOT read alone as "is this manager eligible" — the real
+ * eligibility query (managerDirectMessages.ts's
+ * findEligibleManagersForDirectMessageRoundRobin) always re-checks
+ * isActive/role/company-access live, the same defense-in-depth already used
+ * by findEligibleForManagerRoundRobin — this table only ever records the
+ * toggle itself. */
+export const managerDirectMessageOptIns = pgTable("manager_direct_message_opt_ins", {
+  id: id(),
+  managerUserId: uuid("manager_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "restrict" }),
+  createdBy: uuid("created_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+  createdAt: createdAt(),
+}, (t) => [
+  uniqueIndex("manager_direct_message_optins_manager_company_idx").on(t.managerUserId, t.companyId),
+  index("manager_direct_message_optins_company_idx").on(t.companyId),
+]);
+
+/** One row per company — the persisted "whose turn is next" state for
+ * Non-Campaign Direct Message Round Robin, assigning a CONVERSATION
+ * (never a contact/lead) to an opted-in Manager. Deliberately a SEPARATE
+ * cursor from companyRoundRobinCursors (Agent pool) and
+ * campaignRoundRobinCursors (per-campaign Manager-scoped Agent pool) — this
+ * is a third, independent rotation over a third, independent pool (opted-in
+ * Managers), never sharing state with either existing cursor. Same
+ * SELECT...FOR UPDATE-before-reading-unassigned-work discipline as both. */
+export const companyManagerRoundRobinCursors = pgTable("company_manager_round_robin_cursors", {
+  companyId: uuid("company_id").primaryKey().references(() => companies.id, { onDelete: "cascade" }),
+  lastAssignedManagerId: uuid("last_assigned_manager_id").references(() => users.id, { onDelete: "set null" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 /** Physically exists in both local databases (migration 0012, from an
  * earlier, larger Agent Availability attempt) — declared here so schema.ts
  * stays accurate and a future `drizzle-kit generate` doesn't propose
@@ -252,6 +290,41 @@ export const campaigns = pgTable("campaigns", {
   createdAt: createdAt(),
 }, (t) => [
   index("campaigns_company_id_idx").on(t.companyId),
+]);
+
+/** Meta Ads Campaign Assignment — deliberately a SEPARATE table from
+ * `campaigns`, never a new column on it and never sharing `campaigns.ownerId`.
+ * A Meta Ads campaign is an EXTERNAL object (lives in Meta/Metricool, fetched
+ * read-only via metricoolProvider.listMetaAdsCampaigns), not an internal CRM
+ * campaign — `metaCampaignId` is that external, opaque string id, structurally
+ * incapable of colliding with an internal `campaigns.id` uuid since it's never
+ * validated as one and never joined against that table.
+ *
+ * One row per (companyId, metaCampaignId) — mirrors campaigns.ownerId's own
+ * "one owner, reassigning is an UPDATE" model, not a many-to-many table,
+ * so assigning an already-assigned Meta campaign to a different Manager is a
+ * single row update, same semantics as reassignCampaignManager.
+ *
+ * campaignName is a SNAPSHOT captured at assignment time, not a live join —
+ * this is what satisfies "preserve existing assignments if a Metricool
+ * account disconnects or an external campaign becomes unavailable": this
+ * row has no foreign key into anything Metricool-owned, so it can never be
+ * cascaded away or orphaned by an external disconnect. The live picker
+ * (listMetaAdsCampaignsForCompany) is a completely separate, best-effort
+ * read used only to populate "what could I add" — never required for "what
+ * did I already assign" to keep working. */
+export const metaAdsCampaignAssignments = pgTable("meta_ads_campaign_assignments", {
+  id: id(),
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "restrict" }),
+  managerUserId: uuid("manager_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
+  metaCampaignId: text("meta_campaign_id").notNull(),
+  metaCampaignName: text("meta_campaign_name"),
+  createdBy: uuid("created_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+  createdAt: createdAt(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("meta_ads_assignments_company_campaign_idx").on(t.companyId, t.metaCampaignId),
+  index("meta_ads_assignments_manager_idx").on(t.managerUserId),
 ]);
 
 /** One row per campaign — the persisted "whose turn is next" state for the

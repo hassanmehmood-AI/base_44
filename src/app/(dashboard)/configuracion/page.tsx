@@ -113,6 +113,13 @@ export default async function ConfiguracionPage() {
       // Superuser viewer doesn't use this (they scope by the SELECTED
       // user's own company grants instead, fetched client-side).
       viewerCompanyId={session?.user.companyIds[0] ?? null}
+      // Full company list for a Director viewer — unlike viewerCompanyId
+      // (just the first one), the Manager-creation company picker needs
+      // every company the Director actually has, since a Director can be
+      // granted more than one (see Manager Campaign Assignment's explicit
+      // company-selection requirement: never silently default to "all of
+      // them" the way Agent creation still does).
+      viewerCompanyIds={isDirector ? session!.user.companyIds : []}
       users={users}
       currentUserId={session?.user.id ?? ""}
     />

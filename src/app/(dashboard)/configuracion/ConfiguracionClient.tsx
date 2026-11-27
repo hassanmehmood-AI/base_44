@@ -16,6 +16,7 @@ import { cn } from "@/lib/cn";
 import type { PipelineStage } from "@/server/repositories/pipelineStages";
 import type { Company } from "@/server/repositories/companies";
 import { getSortedCountryOptions, type CountryCode } from "@/lib/phone";
+import { findCampaignsNeedingReassignmentConfirmation } from "@/lib/campaignAssignment";
 import { ROLE_KEYS, MODULE_KEYS, type RoleKey, type ModuleKey } from "@/server/constants";
 import { ROLE_LABEL, ROLE_LABEL_ES } from "@/lib/roles";
 import {
@@ -33,6 +34,14 @@ import {
   getAgentManagerAction,
   getManagerTeamAction,
   setAgentManagerAction,
+  getCampaignsForCompanyAction,
+  getCampaignsForManagerAction,
+  assignCampaignToManagerAction,
+  getMetaAdsCampaignsForCompanyAction,
+  getMetaAdsAssignmentsForManagerAction,
+  setMetaAdsCampaignAssignmentAction,
+  getManagerDirectMessageOptInAction,
+  setManagerDirectMessageOptInAction,
   retryMetricoolProvisioningAction,
   generateMetricoolConnectionLinkAction,
   listLinkableMetricoolBrandsAction,
@@ -143,6 +152,7 @@ export function ConfiguracionClient({
   canManagePermissions,
   viewerRoleKey,
   viewerCompanyId,
+  viewerCompanyIds,
   users,
   currentUserId,
 }: {
@@ -167,6 +177,11 @@ export function ConfiguracionClient({
   canManagePermissions: boolean;
   viewerRoleKey: RoleKey;
   viewerCompanyId: string | null;
+  /** Every company a Director viewer has (empty for any other role — a
+   * Superuser picks from the full `companies` list instead, and nothing else
+   * needs this). Used only by the Manager-creation company picker; every
+   * other existing use of viewerCompanyId is untouched. */
+  viewerCompanyIds: string[];
   users: UserRow[];
   currentUserId: string;
 }) {
@@ -633,6 +648,26 @@ export function ConfiguracionClient({
                     companyIds={isSuperuser ? Array.from(companyIds) : viewerCompanyId ? [viewerCompanyId] : []}
                   />
                 )}
+                {!isSuperuserSelected && selected.roleKey === "CALL_CENTER_LEAD" && (
+                  <ManagerCampaignsPanel
+                    managerId={selected.id}
+                    managerName={selected.fullName}
+                    companyIds={isSuperuser ? Array.from(companyIds) : viewerCompanyId ? [viewerCompanyId] : []}
+                  />
+                )}
+                {!isSuperuserSelected && selected.roleKey === "CALL_CENTER_LEAD" && (
+                  <ManagerMetaAdsPanel
+                    managerId={selected.id}
+                    managerName={selected.fullName}
+                    companyIds={isSuperuser ? Array.from(companyIds) : viewerCompanyId ? [viewerCompanyId] : []}
+                  />
+                )}
+                {!isSuperuserSelected && selected.roleKey === "CALL_CENTER_LEAD" && (
+                  <ManagerDirectMessagePanel
+                    managerId={selected.id}
+                    companyIds={isSuperuser ? Array.from(companyIds) : viewerCompanyId ? [viewerCompanyId] : []}
+                  />
+                )}
 
                 {accessError && <p className="text-[13px] text-danger">{accessError}</p>}
 
@@ -770,6 +805,7 @@ export function ConfiguracionClient({
         onClose={() => setAddUserOpen(false)}
         companies={realCompanies}
         viewerRoleKey={viewerRoleKey}
+        viewerCompanyIds={viewerCompanyIds}
       />
     </div>
   );
@@ -3193,16 +3229,21 @@ function AddCompanyModal({ open, onClose }: { open: boolean; onClose: () => void
   );
 }
 
+type CampaignOption = Awaited<ReturnType<typeof getCampaignsForCompanyAction>>["campaigns"][number];
+type MetaAdsCampaignOption = Awaited<ReturnType<typeof getMetaAdsCampaignsForCompanyAction>>["campaigns"][number];
+
 function AddUserModal({
   open,
   onClose,
   companies,
   viewerRoleKey,
+  viewerCompanyIds,
 }: {
   open: boolean;
   onClose: () => void;
   companies: Company[];
   viewerRoleKey: RoleKey;
+  viewerCompanyIds: string[];
 }) {
   const { t, language } = useLanguage();
   const roleLabels = language === "es" ? ROLE_LABEL_ES : ROLE_LABEL;
@@ -3223,6 +3264,88 @@ function AddUserModal({
   // role being created regardless of leftover dropdown state — no fragile
   // reliance on the initial useState value staying in sync.
   const effectiveRoleKey = creatableRoles.length === 1 ? creatableRoles[0] : roleKey;
+  const isManagerRole = effectiveRoleKey === "CALL_CENTER_LEAD";
+
+  // Manager Campaign Assignment — explicit single-company selection (never
+  // "every company the viewer has", see usersService.resolveManagerCompanyId's
+  // doc comment for why this is scoped ONLY to CALL_CENTER_LEAD creation).
+  // A Director sees just their own companies; a Superuser sees every company.
+  const managerCompanyOptions = viewerIsSuperuser ? companies : companies.filter((c) => viewerCompanyIds.includes(c.id));
+  const [managerCompanyId, setManagerCompanyId] = useState("");
+  const [campaignOptions, setCampaignOptions] = useState<CampaignOption[]>([]);
+  const [loadingCampaigns, setLoadingCampaigns] = useState(false);
+  const [campaignSearch, setCampaignSearch] = useState("");
+  const [selectedCampaignIds, setSelectedCampaignIds] = useState<Set<string>>(new Set());
+  const [confirmReassignOpen, setConfirmReassignOpen] = useState(false);
+
+  // Section B: Meta Ads Campaigns (via Metricool) — completely separate
+  // state from Section A above; a company change resets/refetches both
+  // independently, but selecting in one never touches the other's state.
+  const [metaAdsCampaignOptions, setMetaAdsCampaignOptions] = useState<MetaAdsCampaignOption[]>([]);
+  const [loadingMetaAdsCampaigns, setLoadingMetaAdsCampaigns] = useState(false);
+  const [metaAdsConnectionIssue, setMetaAdsConnectionIssue] = useState<string | undefined>();
+  const [metaAdsUnrecognizedRowCount, setMetaAdsUnrecognizedRowCount] = useState(0);
+  const [selectedMetaAdsCampaignIds, setSelectedMetaAdsCampaignIds] = useState<Set<string>>(new Set());
+
+  // Non-Campaign Direct Message Round Robin opt-in — a third, completely
+  // independent toggle, never tied to Section A/B's state or fetch effects.
+  const [directMessageOptIn, setDirectMessageOptIn] = useState(false);
+
+  // Default to the first available company whenever the picker becomes
+  // relevant (role switched to Manager, or the available options changed) —
+  // "Default to a single selected company for Manager creation."
+  useEffect(() => {
+    if (!isManagerRole) return;
+    if (managerCompanyId && managerCompanyOptions.some((c) => c.id === managerCompanyId)) return;
+    setManagerCompanyId(managerCompanyOptions[0]?.id ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only re-derives the default when role/options change, not on every managerCompanyId set
+  }, [isManagerRole, managerCompanyOptions.map((c) => c.id).join(",")]);
+
+  // Reset/revalidate selected campaigns whenever the selected company
+  // changes — a campaign selected under a previous company could never be
+  // valid for a new one, so it must never silently carry over.
+  useEffect(() => {
+    setSelectedCampaignIds(new Set());
+    setCampaignSearch("");
+    if (!isManagerRole || !managerCompanyId) {
+      setCampaignOptions([]);
+      return;
+    }
+    let active = true;
+    setLoadingCampaigns(true);
+    getCampaignsForCompanyAction(managerCompanyId).then((res) => {
+      if (!active) return;
+      setCampaignOptions(res.campaigns);
+      setLoadingCampaigns(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isManagerRole, managerCompanyId]);
+
+  // Section B's own, independent reset/refetch-on-company-change effect —
+  // never shares a variable with Section A's effect above.
+  useEffect(() => {
+    setSelectedMetaAdsCampaignIds(new Set());
+    setMetaAdsConnectionIssue(undefined);
+    setMetaAdsUnrecognizedRowCount(0);
+    if (!isManagerRole || !managerCompanyId) {
+      setMetaAdsCampaignOptions([]);
+      return;
+    }
+    let active = true;
+    setLoadingMetaAdsCampaigns(true);
+    getMetaAdsCampaignsForCompanyAction(managerCompanyId).then((res) => {
+      if (!active) return;
+      setMetaAdsCampaignOptions(res.campaigns);
+      setMetaAdsConnectionIssue(res.connectionIssue);
+      setMetaAdsUnrecognizedRowCount(res.unrecognizedRowCount ?? 0);
+      setLoadingMetaAdsCampaigns(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isManagerRole, managerCompanyId]);
 
   function handleClose() {
     setFullName("");
@@ -3231,8 +3354,23 @@ function AddUserModal({
     setRoleKey(creatableRoles.includes("CALL_CENTER_AGENT") ? "CALL_CENTER_AGENT" : creatableRoles[0]);
     setCompanyIds(new Set());
     setModuleKeys(new Set());
+    setManagerCompanyId("");
+    setSelectedCampaignIds(new Set());
+    setCampaignSearch("");
+    setSelectedMetaAdsCampaignIds(new Set());
+    setDirectMessageOptIn(false);
+    setConfirmReassignOpen(false);
     setError(undefined);
     onClose();
+  }
+
+  function toggleMetaAdsCampaign(id: string) {
+    setSelectedMetaAdsCampaignIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   }
 
   function toggleCompany(id: string) {
@@ -3253,8 +3391,29 @@ function AddUserModal({
     });
   }
 
-  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  function toggleCampaign(id: string) {
+    setSelectedCampaignIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  // Campaigns that already have a different owner — selecting these would
+  // silently move them away from whoever manages them today, so creation
+  // must stop and ask for explicit confirmation first ("never silently
+  // transfer a campaign away from another Manager").
+  const reassignedCampaigns = findCampaignsNeedingReassignmentConfirmation(campaignOptions, selectedCampaignIds);
+  // Section B's own reassignment check — same "never silently transfer"
+  // rule as Section A, computed independently against metaAdsCampaignOptions
+  // (shape differs slightly: assignedToManagerId, not ownerId).
+  const reassignedMetaAdsCampaigns = metaAdsCampaignOptions.filter((c) => selectedMetaAdsCampaignIds.has(c.id) && c.assignedToManagerId);
+  const filteredCampaignOptions = campaignSearch.trim()
+    ? campaignOptions.filter((c) => c.name.toLowerCase().includes(campaignSearch.trim().toLowerCase()))
+    : campaignOptions;
+
+  async function performCreate() {
     setPending(true);
     setError(undefined);
     const result = await createUserAction({
@@ -3262,17 +3421,38 @@ function AddUserModal({
       email,
       password,
       roleKey: effectiveRoleKey,
-      // Ignored server-side for a Director/Manager creator (always forced to
-      // their own company) — only meaningful when viewerIsSuperuser.
+      // Ignored server-side for a Director/Manager-of-Agents creator
+      // (forced to their own company) and for Manager creation (uses
+      // companyId below instead) — only meaningful when viewerIsSuperuser
+      // is creating a non-Manager role.
       companyIds: Array.from(companyIds),
+      metaAdsCampaigns: isManagerRole
+        ? Array.from(selectedMetaAdsCampaignIds).map((id) => ({
+            id,
+            name: metaAdsCampaignOptions.find((c) => c.id === id)?.name ?? id,
+          }))
+        : undefined,
+      directMessageOptIn: isManagerRole ? directMessageOptIn : undefined,
       modules: Array.from(moduleKeys),
+      companyId: isManagerRole ? managerCompanyId : undefined,
+      campaignIds: isManagerRole ? Array.from(selectedCampaignIds) : undefined,
     });
     setPending(false);
+    setConfirmReassignOpen(false);
     if (result.error) {
       setError(result.error);
       return;
     }
     handleClose();
+  }
+
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (isManagerRole && (reassignedCampaigns.length > 0 || reassignedMetaAdsCampaigns.length > 0)) {
+      setConfirmReassignOpen(true);
+      return;
+    }
+    await performCreate();
   }
 
   const isSuperuserRole = effectiveRoleKey === "SUPERUSER";
@@ -3333,6 +3513,167 @@ function AddUserModal({
               "Los superusuarios tienen acceso implícito a todas las empresas y módulos."
             )}
           </p>
+        ) : isManagerRole ? (
+          <>
+            <div>
+              <p className="mb-2 text-[11px] font-semibold tracking-wide text-text-tertiary">
+                {t("COMPANY", "EMPRESA")}
+              </p>
+              {managerCompanyOptions.length === 0 ? (
+                <p className="rounded-lg bg-warning-50 px-3.5 py-2.5 text-[13px] text-warning-700">
+                  {t("You don't have a company assigned yet.", "Todavía no tienes una empresa asignada.")}
+                </p>
+              ) : (
+                <Select value={managerCompanyId} onChange={(e) => setManagerCompanyId(e.target.value)}>
+                  {managerCompanyOptions.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              <p className="mt-1.5 text-[12px] text-text-secondary">
+                {t(
+                  "This Manager will ONLY get access to this one company — not every company you manage.",
+                  "Este Gerente SOLO tendrá acceso a esta empresa — no a todas las empresas que administras."
+                )}
+              </p>
+            </div>
+
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <p className="text-[11px] font-semibold tracking-wide text-text-tertiary">
+                  {t("SECTION A — MANUAL LEAD CAMPAIGNS (OPTIONAL)", "SECCIÓN A — CAMPAÑAS DE LEADS MANUALES (OPCIONAL)")}
+                </p>
+                {selectedCampaignIds.size > 0 && (
+                  <span className="text-[12px] text-text-secondary">
+                    {t(`${selectedCampaignIds.size} selected`, `${selectedCampaignIds.size} seleccionadas`)}
+                  </span>
+                )}
+              </div>
+              <SearchInput
+                value={campaignSearch}
+                onChange={(e) => setCampaignSearch(e.target.value)}
+                placeholder={t("Search campaigns...", "Buscar campañas...")}
+                disabled={!managerCompanyId || loadingCampaigns}
+              />
+              <div className="mt-2 flex max-h-48 flex-col gap-1 overflow-y-auto rounded-lg border border-border p-1.5">
+                {loadingCampaigns ? (
+                  <p className="px-2 py-2 text-[13px] text-text-secondary">{t("Loading campaigns...", "Cargando campañas...")}</p>
+                ) : filteredCampaignOptions.length === 0 ? (
+                  <p className="px-2 py-2 text-[13px] text-text-secondary">
+                    {campaignOptions.length === 0
+                      ? t("No campaigns in this company yet.", "Todavía no hay campañas en esta empresa.")
+                      : t("No campaigns match your search.", "Ninguna campaña coincide con tu búsqueda.")}
+                  </p>
+                ) : (
+                  filteredCampaignOptions.map((c) => (
+                    <button
+                      type="button"
+                      key={c.id}
+                      onClick={() => toggleCampaign(c.id)}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium transition-colors",
+                        selectedCampaignIds.has(c.id) ? "bg-brand-50 text-brand-700" : "text-text-secondary hover:bg-surface-muted"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <CheckCircle2 className={cn("h-3.5 w-3.5 shrink-0", selectedCampaignIds.has(c.id) ? "text-brand" : "text-gray-300")} />
+                        <span className="truncate">{c.name}</span>
+                      </span>
+                      {c.ownerName && (
+                        <span className="shrink-0 rounded-full bg-warning-50 px-2 py-0.5 text-[11px] font-medium text-warning-700">
+                          {t(`Assigned: ${c.ownerName}`, `Asignada: ${c.ownerName}`)}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <p className="text-[11px] font-semibold tracking-wide text-text-tertiary">
+                  {t("SECTION B — META ADS CAMPAIGNS (VIA METRICOOL, OPTIONAL)", "SECCIÓN B — CAMPAÑAS DE META ADS (VÍA METRICOOL, OPCIONAL)")}
+                </p>
+                {selectedMetaAdsCampaignIds.size > 0 && (
+                  <span className="text-[12px] text-text-secondary">
+                    {t(`${selectedMetaAdsCampaignIds.size} selected`, `${selectedMetaAdsCampaignIds.size} seleccionadas`)}
+                  </span>
+                )}
+              </div>
+              <div className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-lg border border-border p-1.5">
+                {loadingMetaAdsCampaigns ? (
+                  <p className="px-2 py-2 text-[13px] text-text-secondary">{t("Loading Meta Ads campaigns...", "Cargando campañas de Meta Ads...")}</p>
+                ) : metaAdsConnectionIssue ? (
+                  <p className="px-2 py-2 text-[13px] text-text-secondary">{metaAdsConnectionIssue}</p>
+                ) : metaAdsCampaignOptions.length === 0 ? (
+                  <p className="px-2 py-2 text-[13px] text-text-secondary">
+                    {t("No Meta Ads campaigns found for this company's connected account.", "No se encontraron campañas de Meta Ads para la cuenta conectada de esta empresa.")}
+                  </p>
+                ) : (
+                  metaAdsCampaignOptions.map((c) => (
+                    <button
+                      type="button"
+                      key={c.id}
+                      onClick={() => toggleMetaAdsCampaign(c.id)}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium transition-colors",
+                        selectedMetaAdsCampaignIds.has(c.id) ? "bg-brand-50 text-brand-700" : "text-text-secondary hover:bg-surface-muted"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <CheckCircle2 className={cn("h-3.5 w-3.5 shrink-0", selectedMetaAdsCampaignIds.has(c.id) ? "text-brand" : "text-gray-300")} />
+                        <span className="truncate">{c.name}</span>
+                      </span>
+                      {c.assignedToManagerId && (
+                        <span className="shrink-0 rounded-full bg-warning-50 px-2 py-0.5 text-[11px] font-medium text-warning-700">
+                          {t("Already assigned", "Ya asignada")}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+              {metaAdsUnrecognizedRowCount > 0 && (
+                <p className="mt-1.5 text-[12px] text-warning-700">
+                  {t(
+                    `${metaAdsUnrecognizedRowCount} campaign(s) were returned by Metricool in a format this CRM doesn't recognize yet and were left out of the list above.`,
+                    `${metaAdsUnrecognizedRowCount} campaña(s) fueron devueltas por Metricool en un formato que este CRM aún no reconoce y se excluyeron de la lista anterior.`
+                  )}
+                </p>
+              )}
+            </div>
+
+            <div>
+              <p className="mb-2 text-[11px] font-semibold tracking-wide text-text-tertiary">
+                {t("NON-CAMPAIGN DIRECT MESSAGES", "MENSAJES DIRECTOS SIN CAMPAÑA")}
+              </p>
+              <PermissionCheckbox
+                label={t("Receive Non-Campaign Direct Messages", "Recibir mensajes directos sin campaña")}
+                checked={directMessageOptIn}
+                onClick={() => setDirectMessageOptIn((v) => !v)}
+              />
+              <p className="mt-1.5 text-[12px] text-text-secondary">
+                {t(
+                  "When enabled, this Manager becomes eligible for automatic Round Robin assignment of inbound conversations that don't belong to any campaign — completely independent from Sections A and B above.",
+                  "Al activarlo, este gerente será elegible para la asignación automática por turnos de conversaciones entrantes que no pertenecen a ninguna campaña — completamente independiente de las Secciones A y B anteriores."
+                )}
+              </p>
+            </div>
+
+            <div>
+              <p className="mb-2 text-[11px] font-semibold tracking-wide text-text-tertiary">
+                {t("MODULE ACCESS", "ACCESO A MÓDULOS")}
+              </p>
+              <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto">
+                {MODULE_KEYS.map((m) => (
+                  <PermissionCheckbox key={m} label={moduleLabels[m]} checked={moduleKeys.has(m)} onClick={() => toggleModule(m)} />
+                ))}
+              </div>
+            </div>
+          </>
         ) : (
           <>
             {!viewerIsSuperuser && (
@@ -3385,11 +3726,49 @@ function AddUserModal({
           <Button type="button" variant="outline" onClick={handleClose}>
             {t("Cancel", "Cancelar")}
           </Button>
-          <Button type="submit" disabled={pending}>
+          <Button type="submit" disabled={pending || (isManagerRole && !managerCompanyId)}>
             {pending ? t("Adding...", "Agregando...") : t("Add user", "Agregar usuario")}
           </Button>
         </div>
       </form>
+
+      <Modal
+        open={confirmReassignOpen}
+        onClose={() => (pending ? undefined : setConfirmReassignOpen(false))}
+        title={t("Reassign campaigns to this new Manager?", "¿Reasignar campañas a este nuevo gerente?")}
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-[13.5px] leading-6 text-text-secondary">
+            {t(
+              `${reassignedCampaigns.length + reassignedMetaAdsCampaigns.length} of the selected campaigns already have a different Manager. Creating this account will move them to ${fullName || "the new Manager"} instead.`,
+              `${reassignedCampaigns.length + reassignedMetaAdsCampaigns.length} de las campañas seleccionadas ya tienen otro gerente. Crear esta cuenta las moverá a ${fullName || "el nuevo gerente"}.`
+            )}
+          </p>
+          <ul className="flex max-h-40 flex-col gap-1 overflow-y-auto rounded-lg bg-surface-muted p-2">
+            {reassignedCampaigns.map((c) => (
+              <li key={c.id} className="flex items-center justify-between px-1.5 py-1 text-[13px]">
+                <span className="truncate text-text-primary">{c.name}</span>
+                <span className="shrink-0 text-text-secondary">{t(`from ${c.ownerName}`, `de ${c.ownerName}`)}</span>
+              </li>
+            ))}
+            {reassignedMetaAdsCampaigns.map((c) => (
+              <li key={c.id} className="flex items-center justify-between px-1.5 py-1 text-[13px]">
+                <span className="truncate text-text-primary">{c.name}</span>
+                <span className="shrink-0 text-text-secondary">{t("Meta Ads — reassigned", "Meta Ads — reasignada")}</span>
+              </li>
+            ))}
+          </ul>
+          {error && <p className="text-[13px] text-danger">{error}</p>}
+          <div className="flex justify-end gap-3">
+            <Button variant="outline" onClick={() => setConfirmReassignOpen(false)} disabled={pending}>
+              {t("Cancel", "Cancelar")}
+            </Button>
+            <Button onClick={performCreate} disabled={pending}>
+              {pending ? t("Creating...", "Creando...") : t("Confirm reassignment & create", "Confirmar reasignación y crear")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </Modal>
   );
 }
@@ -3572,6 +3951,420 @@ function ManagerTeamPanel({ managerId, companyIds }: { managerId: string; compan
             </div>
           ))}
         </div>
+      )}
+    </Card>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Manager Campaigns panel — review/add/remove which campaigns a Manager owns,
+// from the user-management side (the Campañas page already lets a Director
+// do the same thing campaign-by-campaign; this is the manager-centric
+// mirror of that same reassignCampaignManager action).
+// -----------------------------------------------------------------------------
+
+function ManagerCampaignsPanel({
+  managerId,
+  managerName,
+  companyIds,
+}: {
+  managerId: string;
+  managerName: string;
+  companyIds: string[];
+}) {
+  const { t } = useLanguage();
+  const companyId = companyIds.length === 1 ? companyIds[0] : undefined;
+  const [owned, setOwned] = useState<CampaignOption[]>([]);
+  const [options, setOptions] = useState<CampaignOption[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [addValue, setAddValue] = useState("");
+  const [pendingAction, setPendingAction] = useState<{ campaignId: string; campaignName: string; fromOwnerName: string | null } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+
+  async function refresh() {
+    if (!companyId) return;
+    setLoading(true);
+    const [ownedRes, optionsRes] = await Promise.all([
+      getCampaignsForManagerAction(managerId, companyId),
+      getCampaignsForCompanyAction(companyId),
+    ]);
+    setOwned(ownedRes.campaigns);
+    setOptions(optionsRes.campaigns);
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    setAddValue("");
+    setError(undefined);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- kicks off a loading flag for the fetch this effect triggers, not a synchronous derived-state mirror
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [managerId, companyId]);
+
+  // Campaigns not already owned by this manager — the "add" dropdown's
+  // options, including ones owned by a DIFFERENT manager (shown with their
+  // current owner so picking one is a visible, deliberate reassignment, never
+  // a silent transfer).
+  const addableOptions = options.filter((c) => c.ownerId !== managerId);
+
+  async function handleAdd() {
+    if (!addValue) return;
+    const campaign = options.find((c) => c.id === addValue);
+    if (!campaign) return;
+    const needsConfirmation = findCampaignsNeedingReassignmentConfirmation(options, [campaign.id], managerId).length > 0;
+    if (needsConfirmation && campaign.ownerName) {
+      setPendingAction({ campaignId: campaign.id, campaignName: campaign.name, fromOwnerName: campaign.ownerName });
+      return;
+    }
+    await applyAssign(campaign.id);
+  }
+
+  async function applyAssign(campaignId: string) {
+    setBusy(true);
+    setError(undefined);
+    const result = await assignCampaignToManagerAction(campaignId, managerId);
+    setBusy(false);
+    setPendingAction(null);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setAddValue("");
+    await refresh();
+  }
+
+  async function handleRemove(campaignId: string) {
+    setBusy(true);
+    setError(undefined);
+    const result = await assignCampaignToManagerAction(campaignId, null);
+    setBusy(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    await refresh();
+  }
+
+  return (
+    <Card className="p-6">
+      <CardTitle>{t("Section A — Manual Lead Campaigns", "Sección A — Campañas de Leads Manuales")}</CardTitle>
+      {!companyId ? (
+        <p className="mt-3 text-[13px] text-text-secondary">
+          {t(
+            "Assign exactly one company above to manage this manager's campaigns.",
+            "Asigna exactamente una empresa arriba para administrar las campañas de este gerente."
+          )}
+        </p>
+      ) : loading ? (
+        <p className="mt-3 text-[13px] text-text-secondary">{t("Loading...", "Cargando...")}</p>
+      ) : (
+        <>
+          {error && <p className="mt-3 text-[13px] text-danger">{error}</p>}
+          {owned.length === 0 ? (
+            <p className="mt-3 text-[13px] text-text-secondary">
+              {t("No campaigns assigned to this manager yet.", "Todavía no hay campañas asignadas a este gerente.")}
+            </p>
+          ) : (
+            <div className="mt-3 flex flex-col gap-2">
+              {owned.map((c) => (
+                <div key={c.id} className="flex items-center justify-between gap-2.5 rounded-lg bg-surface-muted px-3 py-2">
+                  <span className="truncate text-[13.5px] font-medium text-text-primary">{c.name}</span>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => handleRemove(c.id)}>
+                    {t("Remove", "Quitar")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-4 flex items-center gap-2">
+            <Select value={addValue} onChange={(e) => setAddValue(e.target.value)} disabled={busy || addableOptions.length === 0} className="flex-1">
+              <option value="">{t("Select a campaign to add...", "Selecciona una campaña para agregar...")}</option>
+              {addableOptions.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                  {c.ownerName ? ` (${t("currently", "actualmente")}: ${c.ownerName})` : ""}
+                </option>
+              ))}
+            </Select>
+            <Button size="sm" disabled={busy || !addValue} onClick={handleAdd}>
+              {t("Add", "Agregar")}
+            </Button>
+          </div>
+        </>
+      )}
+
+      <Modal
+        open={!!pendingAction}
+        onClose={() => (busy ? undefined : setPendingAction(null))}
+        title={t("Reassign this campaign?", "¿Reasignar esta campaña?")}
+      >
+        {pendingAction && (
+          <div className="flex flex-col gap-4">
+            <p className="text-[13.5px] leading-6 text-text-secondary">
+              {t(
+                `${pendingAction.campaignName} is currently managed by ${pendingAction.fromOwnerName}. This moves it to ${managerName} instead.`,
+                `${pendingAction.campaignName} actualmente la administra ${pendingAction.fromOwnerName}. Esto la moverá a ${managerName}.`
+              )}
+            </p>
+            {error && <p className="text-[13px] text-danger">{error}</p>}
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => setPendingAction(null)} disabled={busy}>
+                {t("Cancel", "Cancelar")}
+              </Button>
+              <Button onClick={() => applyAssign(pendingAction.campaignId)} disabled={busy}>
+                {busy ? t("Reassigning...", "Reasignando...") : t("Confirm reassignment", "Confirmar reasignación")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </Card>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Section B: Meta Ads Campaigns (via Metricool) panel — the review/add/remove
+// surface for Meta Ads Campaign Assignment. Deliberately a SEPARATE component
+// from ManagerCampaignsPanel above, reading/writing a completely different
+// table (meta_ads_campaign_assignments) through completely different actions
+// — selecting/removing here never touches Section A's campaigns.ownerId data.
+// -----------------------------------------------------------------------------
+
+function ManagerMetaAdsPanel({
+  managerId,
+  managerName,
+  companyIds,
+}: {
+  managerId: string;
+  managerName: string;
+  companyIds: string[];
+}) {
+  const { t } = useLanguage();
+  const companyId = companyIds.length === 1 ? companyIds[0] : undefined;
+  const [owned, setOwned] = useState<{ metaCampaignId: string; metaCampaignName: string | null }[]>([]);
+  const [options, setOptions] = useState<MetaAdsCampaignOption[]>([]);
+  const [connectionIssue, setConnectionIssue] = useState<string | undefined>();
+  const [loading, setLoading] = useState(false);
+  const [addValue, setAddValue] = useState("");
+  const [pendingAction, setPendingAction] = useState<{ campaignId: string; campaignName: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+
+  async function refresh() {
+    if (!companyId) return;
+    setLoading(true);
+    const [ownedRes, optionsRes] = await Promise.all([
+      getMetaAdsAssignmentsForManagerAction(managerId, companyId),
+      getMetaAdsCampaignsForCompanyAction(companyId),
+    ]);
+    setOwned(ownedRes.assignments);
+    setOptions(optionsRes.campaigns);
+    setConnectionIssue(optionsRes.connectionIssue);
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    setAddValue("");
+    setError(undefined);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- kicks off a loading flag for the fetch this effect triggers, not a synchronous derived-state mirror
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [managerId, companyId]);
+
+  const ownedIds = new Set(owned.map((o) => o.metaCampaignId));
+  const addableOptions = options.filter((c) => !ownedIds.has(c.id));
+
+  async function handleAdd() {
+    if (!addValue) return;
+    const campaign = options.find((c) => c.id === addValue);
+    if (!campaign) return;
+    if (campaign.assignedToManagerId) {
+      setPendingAction({ campaignId: campaign.id, campaignName: campaign.name });
+      return;
+    }
+    await applyAssign(campaign.id, campaign.name);
+  }
+
+  async function applyAssign(campaignId: string, campaignName: string) {
+    setBusy(true);
+    setError(undefined);
+    const result = await setMetaAdsCampaignAssignmentAction(companyId!, campaignId, campaignName, managerId);
+    setBusy(false);
+    setPendingAction(null);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setAddValue("");
+    await refresh();
+  }
+
+  async function handleRemove(campaignId: string, campaignName: string) {
+    setBusy(true);
+    setError(undefined);
+    const result = await setMetaAdsCampaignAssignmentAction(companyId!, campaignId, campaignName, null);
+    setBusy(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    await refresh();
+  }
+
+  return (
+    <Card className="p-6">
+      <CardTitle>{t("Section B — Meta Ads Campaigns (via Metricool)", "Sección B — Campañas de Meta Ads (vía Metricool)")}</CardTitle>
+      {!companyId ? (
+        <p className="mt-3 text-[13px] text-text-secondary">
+          {t(
+            "Assign exactly one company above to manage this manager's Meta Ads campaigns.",
+            "Asigna exactamente una empresa arriba para administrar las campañas de Meta Ads de este gerente."
+          )}
+        </p>
+      ) : loading ? (
+        <p className="mt-3 text-[13px] text-text-secondary">{t("Loading...", "Cargando...")}</p>
+      ) : (
+        <>
+          {error && <p className="mt-3 text-[13px] text-danger">{error}</p>}
+          {owned.length === 0 ? (
+            <p className="mt-3 text-[13px] text-text-secondary">
+              {t("No Meta Ads campaigns assigned to this manager yet.", "Todavía no hay campañas de Meta Ads asignadas a este gerente.")}
+            </p>
+          ) : (
+            <div className="mt-3 flex flex-col gap-2">
+              {owned.map((c) => (
+                <div key={c.metaCampaignId} className="flex items-center justify-between gap-2.5 rounded-lg bg-surface-muted px-3 py-2">
+                  <span className="truncate text-[13.5px] font-medium text-text-primary">{c.metaCampaignName ?? c.metaCampaignId}</span>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => handleRemove(c.metaCampaignId, c.metaCampaignName ?? c.metaCampaignId)}>
+                    {t("Remove", "Quitar")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {connectionIssue && <p className="mt-3 text-[12.5px] text-text-secondary">{connectionIssue}</p>}
+
+          <div className="mt-4 flex items-center gap-2">
+            <Select value={addValue} onChange={(e) => setAddValue(e.target.value)} disabled={busy || addableOptions.length === 0} className="flex-1">
+              <option value="">{t("Select a Meta Ads campaign to add...", "Selecciona una campaña de Meta Ads para agregar...")}</option>
+              {addableOptions.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                  {c.assignedToManagerId ? ` (${t("already assigned", "ya asignada")})` : ""}
+                </option>
+              ))}
+            </Select>
+            <Button size="sm" disabled={busy || !addValue} onClick={handleAdd}>
+              {t("Add", "Agregar")}
+            </Button>
+          </div>
+        </>
+      )}
+
+      <Modal
+        open={!!pendingAction}
+        onClose={() => (busy ? undefined : setPendingAction(null))}
+        title={t("Reassign this Meta Ads campaign?", "¿Reasignar esta campaña de Meta Ads?")}
+      >
+        {pendingAction && (
+          <div className="flex flex-col gap-4">
+            <p className="text-[13.5px] leading-6 text-text-secondary">
+              {t(
+                `${pendingAction.campaignName} is already assigned to a different manager. This moves it to ${managerName} instead.`,
+                `${pendingAction.campaignName} ya está asignada a otro gerente. Esto la moverá a ${managerName}.`
+              )}
+            </p>
+            {error && <p className="text-[13px] text-danger">{error}</p>}
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => setPendingAction(null)} disabled={busy}>
+                {t("Cancel", "Cancelar")}
+              </Button>
+              <Button onClick={() => applyAssign(pendingAction.campaignId, pendingAction.campaignName)} disabled={busy}>
+                {busy ? t("Reassigning...", "Reasignando...") : t("Confirm reassignment", "Confirmar reasignación")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </Card>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Non-Campaign Direct Message Round Robin panel — a single, independent
+// toggle (never a list like Section A/B's panels). Reads/writes its own
+// table only (manager_direct_message_opt_ins); never shares state with
+// ManagerCampaignsPanel or ManagerMetaAdsPanel above.
+// -----------------------------------------------------------------------------
+
+function ManagerDirectMessagePanel({ managerId, companyIds }: { managerId: string; companyIds: string[] }) {
+  const { t } = useLanguage();
+  const companyId = companyIds.length === 1 ? companyIds[0] : undefined;
+  const [enabled, setEnabled] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+
+  useEffect(() => {
+    if (!companyId) return;
+    let active = true;
+    setLoading(true);
+    getManagerDirectMessageOptInAction(managerId, companyId).then((res) => {
+      if (!active) return;
+      setEnabled(res.enabled);
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [managerId, companyId]);
+
+  async function handleToggle() {
+    if (!companyId) return;
+    const next = !enabled;
+    setBusy(true);
+    setError(undefined);
+    const result = await setManagerDirectMessageOptInAction(managerId, companyId, next);
+    setBusy(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setEnabled(next);
+  }
+
+  return (
+    <Card className="p-6">
+      <CardTitle>{t("Non-Campaign Direct Messages", "Mensajes Directos Sin Campaña")}</CardTitle>
+      {!companyId ? (
+        <p className="mt-3 text-[13px] text-text-secondary">
+          {t(
+            "Assign exactly one company above to manage this setting.",
+            "Asigna exactamente una empresa arriba para administrar esta opción."
+          )}
+        </p>
+      ) : loading ? (
+        <p className="mt-3 text-[13px] text-text-secondary">{t("Loading...", "Cargando...")}</p>
+      ) : (
+        <>
+          {error && <p className="mt-3 text-[13px] text-danger">{error}</p>}
+          <div className="mt-3">
+            <PermissionCheckbox
+              label={t("Receive Non-Campaign Direct Messages", "Recibir mensajes directos sin campaña")}
+              checked={enabled}
+              onClick={busy ? () => undefined : handleToggle}
+            />
+          </div>
+          <p className="mt-2 text-[12px] text-text-secondary">
+            {t(
+              "When enabled, this Manager becomes eligible for automatic Round Robin assignment of inbound conversations that don't belong to any campaign.",
+              "Al activarlo, este gerente será elegible para la asignación automática por turnos de conversaciones entrantes que no pertenecen a ninguna campaña."
+            )}
+          </p>
+        </>
       )}
     </Card>
   );

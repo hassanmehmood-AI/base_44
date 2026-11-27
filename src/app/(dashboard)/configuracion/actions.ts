@@ -4,6 +4,9 @@ import { revalidatePath } from "next/cache";
 import * as pipelineStagesService from "@/server/services/pipelineStages";
 import * as companiesService from "@/server/services/companies";
 import * as usersService from "@/server/services/users";
+import * as campaignsService from "@/server/services/campaigns";
+import * as metaAdsCampaignsService from "@/server/services/metaAdsCampaigns";
+import * as managerDirectMessagesService from "@/server/services/managerDirectMessages";
 import * as metricoolOnboardingService from "@/server/services/metricoolOnboarding";
 import * as whapiOnboardingService from "@/server/services/whapiOnboarding";
 import * as emailOnboardingService from "@/server/services/emailOnboarding";
@@ -315,6 +318,16 @@ export async function createUserAction(input: {
   roleKey: RoleKey;
   companyIds: string[];
   modules: ModuleKey[];
+  // CALL_CENTER_LEAD (Manager) creation only — ignored for every other roleKey.
+  companyId?: string;
+  // Section A: Manual Lead Campaigns.
+  campaignIds?: string[];
+  // Section B: Meta Ads Campaigns (via Metricool) — separate storage, never
+  // mixed with campaignIds above.
+  metaAdsCampaigns?: { id: string; name: string }[];
+  // Non-Campaign Direct Message Round Robin opt-in — a third, independent
+  // toggle (separate table, no shared state with Section A/B above).
+  directMessageOptIn?: boolean;
 }): Promise<ActionResult> {
   try {
     await usersService.createUser(input);
@@ -462,6 +475,143 @@ export async function setAgentManagerAction(input: {
     await usersService.setAgentManager(input);
   } catch (e) {
     if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
+    throw e;
+  }
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+// -----------------------------------------------------------------------------
+// Manager Campaign Assignment — campaign picker (Manager creation + the
+// Manager Campaigns panel) and the panel's add/remove action. Reuses
+// campaignsService's existing Director/Superuser authorization boundary
+// (assertDirectorOrSuperuser) end to end; see services/campaigns.ts.
+// -----------------------------------------------------------------------------
+
+/** Campaign picker options for a given company — used by both the Manager
+ * creation modal's campaign multi-select and the Manager Campaigns panel's
+ * "add campaign" control. Includes campaigns already owned by a different
+ * manager (with that owner's name) so the UI can warn before reassigning,
+ * never filtered out silently. */
+export async function getCampaignsForCompanyAction(companyId: string) {
+  try {
+    return { campaigns: await campaignsService.listCampaignsForCompanyScoped(companyId) };
+  } catch {
+    return { campaigns: [] as Awaited<ReturnType<typeof campaignsService.listCampaignsForCompanyScoped>> };
+  }
+}
+
+/** Manager Campaigns panel's data source — every campaign this specific
+ * manager currently owns in this company. */
+export async function getCampaignsForManagerAction(managerUserId: string, companyId: string) {
+  try {
+    return { campaigns: await campaignsService.getCampaignsForManager(managerUserId, companyId) };
+  } catch {
+    return { campaigns: [] as Awaited<ReturnType<typeof campaignsService.getCampaignsForManager>> };
+  }
+}
+
+/** Manager Campaigns panel's add/remove action — a thin wrapper around the
+ * same reassignCampaignManager the Campañas page already uses, so both
+ * surfaces stay perfectly consistent (same authorization, same "never
+ * touches campaign_contacts/contacts/activities" guarantee). Passing
+ * managerUserId=null removes the assignment (campaign becomes unowned).
+ * Revalidates both pages since either one's list could now be stale. */
+export async function assignCampaignToManagerAction(campaignId: string, managerUserId: string | null): Promise<ActionResult> {
+  try {
+    await campaignsService.reassignCampaignManager(campaignId, managerUserId);
+  } catch (e) {
+    if (e instanceof UnauthorizedError) return { error: "Only a Superuser or that company's Director can do this." };
+    if (e instanceof Error) return { error: e.message };
+    throw e;
+  }
+  revalidatePath("/configuracion");
+  revalidatePath("/campanas");
+  return { ok: true };
+}
+
+// -----------------------------------------------------------------------------
+// Section B: Meta Ads Campaigns (via Metricool) — a completely separate
+// assignment system from Section A above. Never shares a type, a table, or
+// an action with the Manual Lead Campaigns code block above it.
+// -----------------------------------------------------------------------------
+
+export type MetaAdsCampaignRow = {
+  id: string;
+  name: string;
+  assignedToManagerId: string | null;
+};
+
+/** Campaign picker for Section B — live Metricool read, scoped to one
+ * company, Director/Superuser only. `connectionIssue` carries a clear,
+ * distinct empty-state reason (not connected / not configured / fetch
+ * error) so the UI never just shows a bare "no campaigns" for every case. */
+export async function getMetaAdsCampaignsForCompanyAction(
+  companyId: string
+): Promise<{ campaigns: MetaAdsCampaignRow[]; connectionIssue?: string; unrecognizedRowCount?: number }> {
+  const result = await metaAdsCampaignsService.listMetaAdsCampaignsForCompany(companyId).catch((e) => {
+    if (e instanceof UnauthorizedError) return { ok: false as const, reason: "error" as const, message: "You don't have access to that company." };
+    throw e;
+  });
+  if (!result.ok) return { campaigns: [], connectionIssue: result.message };
+  return {
+    campaigns: result.campaigns.map((c) => ({ id: c.id, name: c.name, assignedToManagerId: c.assignedToManagerId })),
+    unrecognizedRowCount: result.unrecognizedRowCount,
+  };
+}
+
+/** Manager Meta Ads panel's data source — every Meta Ads campaign this
+ * specific manager currently owns (reads only this CRM's own table, never
+ * Metricool live — see metaAdsCampaigns.ts's doc comment on why). */
+export async function getMetaAdsAssignmentsForManagerAction(managerUserId: string, companyId: string) {
+  try {
+    const rows = await metaAdsCampaignsService.getMetaAdsAssignmentsForManager(managerUserId, companyId);
+    return { assignments: rows.map((r) => ({ metaCampaignId: r.metaCampaignId, metaCampaignName: r.metaCampaignName })) };
+  } catch {
+    return { assignments: [] as { metaCampaignId: string; metaCampaignName: string | null }[] };
+  }
+}
+
+/** Manager Meta Ads panel's add/remove action — managerUserId=null removes
+ * the assignment. Re-validates live against Metricool on every call (see
+ * metaAdsCampaigns.ts's setMetaAdsCampaignAssignment doc comment). */
+export async function setMetaAdsCampaignAssignmentAction(
+  companyId: string,
+  metaCampaignId: string,
+  metaCampaignName: string,
+  managerUserId: string | null
+): Promise<ActionResult> {
+  try {
+    await metaAdsCampaignsService.setMetaAdsCampaignAssignment(companyId, metaCampaignId, metaCampaignName, managerUserId);
+  } catch (e) {
+    if (e instanceof UnauthorizedError) return { error: "Only a Superuser or that company's Director can do this." };
+    if (e instanceof Error) return { error: e.message };
+    throw e;
+  }
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+// -----------------------------------------------------------------------------
+// Non-Campaign Direct Message Round Robin — a THIRD, completely independent
+// Manager toggle. Never shares a table, type, or action with Section A/B
+// above.
+// -----------------------------------------------------------------------------
+
+export async function getManagerDirectMessageOptInAction(managerUserId: string, companyId: string): Promise<{ enabled: boolean }> {
+  try {
+    return { enabled: await managerDirectMessagesService.getManagerDirectMessageOptIn(managerUserId, companyId) };
+  } catch {
+    return { enabled: false };
+  }
+}
+
+export async function setManagerDirectMessageOptInAction(managerUserId: string, companyId: string, enabled: boolean): Promise<ActionResult> {
+  try {
+    await managerDirectMessagesService.setManagerDirectMessageOptIn(managerUserId, companyId, enabled);
+  } catch (e) {
+    if (e instanceof UnauthorizedError) return { error: "Only a Superuser or that company's Director can do this." };
+    if (e instanceof Error) return { error: e.message };
     throw e;
   }
   revalidatePath("/configuracion");

@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { getDb } from "@/db";
-import { campaignContacts, contacts, pipelineStages, users } from "@/db/schema";
+import { campaignContacts, campaigns, contacts, pipelineStages, users } from "@/db/schema";
 
 export type CampaignContact = typeof campaignContacts.$inferSelect;
 export type CampaignMemberRow = {
@@ -66,6 +66,27 @@ export async function findUnassignedContactIdsInTx(tx: ReturnType<typeof getDb>,
     .innerJoin(contacts, eq(campaignContacts.contactId, contacts.id))
     .where(and(eq(campaignContacts.campaignId, campaignId), isNull(contacts.assignedUserId)));
   return rows.map((r) => r.contactId);
+}
+
+/** This contact's campaign-owning Manager, if the contact is linked to a
+ * campaign at all — used by WhatsApp's automatic contact matching to route
+ * an existing campaign lead's conversation to the SAME Manager the lead
+ * already belongs to, preserving campaign-based team isolation. A contact
+ * can only ever be linked into campaign_contacts once (confirmed: addMany's
+ * one caller, importCampaignMembers, only ever passes freshly-created
+ * contact ids — see Manager Campaign Assignment's own investigation), so
+ * this never needs to pick "which campaign" among several. Returns
+ * undefined for a contact with no campaign link, or one whose campaign has
+ * no owner (ownerId null) — both treated identically by the caller
+ * ("nothing confident to route to"). */
+export async function findCampaignOwnerIdByContactId(contactId: string): Promise<string | null | undefined> {
+  const [row] = await getDb()
+    .select({ ownerId: campaigns.ownerId })
+    .from(campaignContacts)
+    .innerJoin(campaigns, eq(campaigns.id, campaignContacts.campaignId))
+    .where(eq(campaignContacts.contactId, contactId))
+    .limit(1);
+  return row?.ownerId;
 }
 
 export async function findContactIdsByCampaignId(campaignId: string): Promise<string[]> {

@@ -296,6 +296,63 @@ export async function createBrand(label: string): Promise<MetricoolBrand> {
   return result.data;
 }
 
+export type MetaAdsCampaign = { id: string; name: string };
+export type MetaAdsCampaignsResult = {
+  campaigns: MetaAdsCampaign[];
+  /** Count of rows the live response contained that didn't match any of the
+   * field-name guesses below — surfaced so the UI can distinguish "Metricool
+   * really has zero campaigns" from "Metricool returned something, but we
+   * don't recognize its shape yet" rather than silently showing an empty
+   * list for both. */
+  unrecognizedRowCount: number;
+};
+
+/** GET /datastudio/fbads/ads — the one Ads-related endpoint confirmed live
+ * against a real account during this feature's investigation (manual,
+ * read-only test call, 2026-11-26): authenticates and returns `200` with a
+ * JSON array; confirmed to require `start`/`end` (ISO `YYYY-MM-DD`) query
+ * params — a request without them returns a structured 400 naming the
+ * missing one. The account tested against had zero ad activity across a
+ * 2023-01-01-to-today range, so **no real non-empty row was ever observed**
+ * — the field-name guesses below (`campaignId`/`campaign_id`/`id`,
+ * `campaignName`/`campaign_name`/`name`) are best-effort, modeled on
+ * Metricool's naming conventions elsewhere in this same file, and MUST be
+ * re-verified against a real response from an account with actual campaigns
+ * before this is trusted in production. A row matching none of these is
+ * never guessed at — it's counted in `unrecognizedRowCount` instead, so the
+ * caller can show "can't read this yet" rather than a silently wrong empty
+ * state. `start`/`end` default to a wide multi-year window (same as the
+ * manual test) so a real campaign that simply isn't recent still appears. */
+/** Pure per-row mapper — exported only so tests can exercise the field-name
+ * guessing directly without a database or network call (this codebase has
+ * no mocking framework; same idiom as whatsapp.ts's mapIncomingMessage).
+ * Returns null (never guesses) for a row matching none of the known
+ * field-name candidates. */
+export function mapMetaAdsCampaignRow(row: unknown): MetaAdsCampaign | null {
+  if (!row || typeof row !== "object") return null;
+  const record = row as Record<string, unknown>;
+  const idValue = record.campaignId ?? record.campaign_id ?? record.id;
+  const nameValue = record.campaignName ?? record.campaign_name ?? record.name;
+  if (typeof idValue !== "string" || idValue.trim().length === 0) return null;
+  return { id: idValue, name: typeof nameValue === "string" && nameValue.trim().length > 0 ? nameValue : idValue };
+}
+
+export async function listMetaAdsCampaigns(blogId: string, start = "2023-01-01", end?: string): Promise<MetaAdsCampaignsResult> {
+  const endDate = end ?? new Date().toISOString().slice(0, 10);
+  const result = await metricoolFetch<unknown>("/datastudio/fbads/ads", blogId, { query: { start, end: endDate } });
+
+  if (!Array.isArray(result)) return { campaigns: [], unrecognizedRowCount: 0 };
+
+  const campaigns: MetaAdsCampaign[] = [];
+  let unrecognizedRowCount = 0;
+  for (const row of result) {
+    const mapped = mapMetaAdsCampaignRow(row);
+    if (mapped) campaigns.push(mapped);
+    else unrecognizedRowCount++;
+  }
+  return { campaigns, unrecognizedRowCount };
+}
+
 /** POST /v2/settings/brands/connections/anonymous-link — Metricool's only
  * officially-supported way to connect a social account without a user
  * logging into Metricool directly: a shareable link to Metricool's own
