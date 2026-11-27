@@ -6,6 +6,7 @@ import {
   getCachedBrand,
   looksLikeUsableMetricoolMessageId,
   matchAlreadySentOutboundMessages,
+  shouldRefuseReply,
   type BrandCache,
 } from "./social";
 import type { MetricoolBrand } from "@/server/integrations/metricool";
@@ -246,4 +247,22 @@ test("matchAlreadySentOutboundMessages: a custom tolerance window is respected",
 
   assert.equal(matchAlreadySentOutboundMessages(remote, local, 2).size, 0);
   assert.equal(matchAlreadySentOutboundMessages(remote, local, 5).size, 1);
+});
+
+// shouldRefuseReply — the safety-review fix: replying must be refused
+// whenever there's neither a genuine Metricool match nor a genuine direct
+// Meta connection, which is exactly the state a disconnected Metricool
+// company's existing conversation falls into. Pure logic, no database.
+
+test("shouldRefuseReply: a genuine Metricool match never refuses, regardless of direct Meta", () => {
+  assert.equal(shouldRefuseReply(true, false), false);
+  assert.equal(shouldRefuseReply(true, true), false);
+});
+
+test("shouldRefuseReply: no Metricool match but a genuine direct Meta connection is allowed through — unchanged existing Meta-direct behavior", () => {
+  assert.equal(shouldRefuseReply(false, true), false);
+});
+
+test("shouldRefuseReply: no Metricool match AND no direct Meta connection must refuse — this is the disconnected-company case the safety review found", () => {
+  assert.equal(shouldRefuseReply(false, false), true);
 });

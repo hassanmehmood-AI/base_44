@@ -403,6 +403,22 @@ export function decideConversationRouting(input: {
 async function processOneEvent(event: whapiInboundEventsRepo.WhapiInboundEvent): Promise<void> {
   const channel = await whapiChannelsRepo.findById(event.whapiChannelId);
   if (!channel) throw new Error(`whapi_channels row ${event.whapiChannelId} no longer exists.`);
+  // Safety-review finding: a message can be staged (durably, in
+  // whapi_inbound_events) while the channel is still ACTIVE, then only
+  // actually get processed later — via the after() dispatch landing late,
+  // or the whapi-pending-trigger cron sweeping up a prior failed attempt —
+  // by which point a Superuser may have disconnected the channel in the
+  // meantime. Re-checking status here (not just at the webhook route's
+  // auth gate) is what makes "disconnected channels can't route messages"
+  // true for already-staged events too, not just new deliveries. Throwing
+  // reuses the existing retry/abandon machinery unchanged: if the channel
+  // is reconnected before MAX_PROCESS_ATTEMPTS is reached, the very next
+  // retry succeeds normally; if it stays disconnected, the event lands in
+  // ABANDONED with a clear, honest lastError instead of being silently
+  // processed or silently dropped.
+  if (channel.status !== "ACTIVE") {
+    throw new Error(`Channel is ${channel.status} — refusing to process this message until it's reconnected.`);
+  }
 
   const message = event.rawPayload as IncomingWhapiMessage;
   const { direction, body, senderLabel } = mapIncomingMessage(message);

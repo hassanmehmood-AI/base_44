@@ -108,6 +108,18 @@ export async function linkExistingMetricoolBrandAction(companyId: string, blogId
   return { ok: true };
 }
 
+/** CRM-side unlink only — see metricoolOnboarding.ts's disconnectBrand doc
+ * comment. Never touches the brand on Metricool's side. */
+export async function disconnectMetricoolBrandAction(companyId: string): Promise<ActionResult> {
+  const result = await metricoolOnboardingService.disconnectBrand(companyId).catch((e) => {
+    if (e instanceof UnauthorizedError || e instanceof Error) return { ok: false as const, message: e.message };
+    throw e;
+  });
+  if (!result.ok) return { error: result.message };
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
 /** DB-only status (no Whapi call) for every given company at once — safe on
  * every Configuración page load, mirroring getMetricoolProvisioningStatusAction. */
 export async function getWhapiProvisioningStatusAction(companyIds: string[]) {
@@ -147,6 +159,28 @@ export async function retryWhapiChannelCreationAction(companyId: string): Promis
 export async function confirmNoWhapiChannelWasCreatedAction(companyId: string): Promise<ActionResult> {
   const result = await whapiOnboardingService.confirmNoChannelWasCreated(companyId).catch((e) => {
     if (e instanceof UnauthorizedError || e instanceof Error) return { ok: false, message: e.message };
+    throw e;
+  });
+  if (!result.ok) return { error: result.message };
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+/** CRM-side disconnect only — see whapiOnboarding.ts's disconnectChannel doc
+ * comment. Never touches the real channel on Whapi's side. */
+export async function disconnectWhapiChannelAction(companyId: string): Promise<ActionResult> {
+  const result = await whapiOnboardingService.disconnectChannel(companyId).catch((e) => {
+    if (e instanceof UnauthorizedError || e instanceof Error) return { ok: false as const, message: e.message };
+    throw e;
+  });
+  if (!result.ok) return { error: result.message };
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+export async function reconnectWhapiChannelAction(companyId: string): Promise<ActionResult> {
+  const result = await whapiOnboardingService.reconnectChannel(companyId).catch((e) => {
+    if (e instanceof UnauthorizedError || e instanceof Error) return { ok: false as const, message: e.message };
     throw e;
   });
   if (!result.ok) return { error: result.message };

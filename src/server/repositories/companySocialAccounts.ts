@@ -44,3 +44,18 @@ export async function create(data: NewCompanySocialAccount): Promise<CompanySoci
   const [row] = await getDb().insert(companySocialAccounts).values(data).returning();
   return row;
 }
+
+/** CRM-side unlink only — deletes this company's rows for the given
+ * platforms (e.g. Metricool's two rows, Instagram + Facebook, that both
+ * point at the same brand). The brand itself is never touched on
+ * Metricool's side — this only removes the CRM's own pointer to it, so
+ * "link existing brand" can re-link the exact same blogId later.
+ * `conversations.companySocialAccountId` is onDelete:"set null" (see
+ * db/schema.ts), so existing conversations safely lose that reference
+ * rather than being blocked or cascaded away. */
+export async function deleteByCompanyIdAndPlatforms(companyId: string, platforms: string[]): Promise<void> {
+  if (platforms.length === 0) return;
+  await getDb()
+    .delete(companySocialAccounts)
+    .where(and(eq(companySocialAccounts.companyId, companyId), inArray(companySocialAccounts.platform, platforms)));
+}

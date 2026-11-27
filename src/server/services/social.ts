@@ -16,6 +16,20 @@ const CHANNEL = "SOCIAL";
 
 const METRICOOL_PLATFORMS = ["METRICOOL_INSTAGRAM", "METRICOOL_FACEBOOK"] as const;
 
+/** Pure decision for replyToConversation's safety guard — exported so tests
+ * can exercise it directly without a database or session (same idiom as
+ * this codebase's other extracted pure decision functions, e.g.
+ * whatsapp.ts's decideConversationRouting). A reply must be refused
+ * whenever there's neither a genuine Metricool match NOR a genuine direct
+ * Meta connection — this is exactly the state a disconnected Metricool
+ * company's existing conversation falls into (companySocialAccountId set to
+ * null by the FK's onDelete:"set null"), and refusing here is what prevents
+ * it from silently falling through to the shared, company-unaware direct
+ * Meta send path. */
+export function shouldRefuseReply(hasMetricoolMatch: boolean, hasDirectMeta: boolean): boolean {
+  return !hasMetricoolMatch && !hasDirectMeta;
+}
+
 function metricoolProviderForPlatform(platform: string): metricoolProvider.MetricoolProvider {
   return platform === "METRICOOL_FACEBOOK" ? "FACEBOOK" : "INSTAGRAM";
 }
@@ -211,6 +225,29 @@ export async function replyToConversation(conversationId: string, body: string) 
   const account = conversation.companySocialAccountId
     ? await companySocialAccountsRepo.findById(conversation.companySocialAccountId)
     : undefined;
+
+  // Safety-review finding: companySocialAccountId being null is NOT only
+  // the two legacy/direct-Meta cases the comment above describes — it's
+  // also what happens the moment metricoolOnboarding.ts's disconnectBrand
+  // deletes this company's row out from under an EXISTING conversation
+  // (onDelete: "set null"). Falling through to metaProvider.sendMessage in
+  // that case would be wrong twice over: meta.ts's sendMessage reads a
+  // single GLOBAL META_PAGE_ACCESS_TOKEN with no per-company scoping at
+  // all, so a disconnected company's reply could silently go out through a
+  // completely unrelated company's Meta Page, not just fail with a
+  // confusing error. The real, current signal for "this company
+  // genuinely uses direct Meta" is a live company_social_accounts row for
+  // META_PAGE/META_INSTAGRAM (what ingestInboundMessage requires to even
+  // resolve a company for Meta's own webhook) — re-checked fresh here
+  // rather than trusting the conversation's own (possibly stale) FK.
+  const hasMetricoolMatch = !!account && (METRICOOL_PLATFORMS as readonly string[]).includes(account.platform);
+  if (!hasMetricoolMatch) {
+    const companyAccounts = await companySocialAccountsRepo.findByCompanyId(conversation.companyId);
+    const hasDirectMeta = companyAccounts.some((a) => a.platform === "META_PAGE" || a.platform === "META_INSTAGRAM");
+    if (shouldRefuseReply(hasMetricoolMatch, hasDirectMeta)) {
+      throw new Error("This company's social account is disconnected — reconnect it in Configuración before replying.");
+    }
+  }
 
   // Metricool-assigned id for this exact send, captured so the next poll
   // (syncMetricoolConversations) recognizes this message as already-stored

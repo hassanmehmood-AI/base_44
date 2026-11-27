@@ -200,9 +200,31 @@ export async function confirmNoChannelWasCreated(companyId: string): Promise<{ o
   return { ok: true, message: "Acknowledged — this company's channel can now be retried." };
 }
 
+/** CRM-side disconnect only — never calls Whapi's API, never deactivates or
+ * cancels the real channel (the user's explicit choice: this just stops
+ * this CRM from treating the number as connected; the paid channel itself
+ * stays alive on Whapi's side, re-linkable via reconnectChannel below with
+ * no new billing event). */
+export async function disconnectChannel(companyId: string): Promise<{ ok: boolean; message: string }> {
+  await assertSuperuser();
+  const row = await whapiChannelsRepo.markDisconnected(companyId);
+  if (!row) return { ok: false, message: "No active WhatsApp channel was found for this company." };
+  return { ok: true, message: "WhatsApp channel disconnected from this CRM." };
+}
+
+/** The inverse — flips a disconnected channel straight back to ACTIVE, no
+ * Whapi API call needed (its real credentials were never touched by
+ * disconnecting). */
+export async function reconnectChannel(companyId: string): Promise<{ ok: boolean; message: string }> {
+  await assertSuperuser();
+  const row = await whapiChannelsRepo.markReconnected(companyId);
+  if (!row) return { ok: false, message: "No disconnected WhatsApp channel was found for this company." };
+  return { ok: true, message: "WhatsApp channel reconnected." };
+}
+
 export type CompanyChannelStatus = {
   companyId: string;
-  status: "NONE" | "PENDING" | "ACTIVE" | "FAILED" | "FAILED_NEEDS_MANUAL_CHECK";
+  status: "NONE" | "PENDING" | "ACTIVE" | "FAILED" | "FAILED_NEEDS_MANUAL_CHECK" | "DISCONNECTED";
 };
 
 /** DB-only (no Whapi call) — safe for every Configuración page load, same

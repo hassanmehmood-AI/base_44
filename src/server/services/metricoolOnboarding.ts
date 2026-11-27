@@ -210,3 +210,21 @@ export async function linkExistingBrand(companyId: string, blogId: string): Prom
   }
   await linkBrandRows(companyId, blogId);
 }
+
+/** CRM-side unlink only — never calls Metricool's API, never deletes or
+ * modifies the brand itself (the user's explicit choice: other companies,
+ * or this same one later, can still reference it). Removes both platform
+ * rows (Instagram + Facebook) this company's brand created, so the company
+ * card goes back to showing "Create brand" / "Link existing brand" —
+ * re-linking the exact same blogId via listLinkableBrands/linkExistingBrand
+ * is how you'd "reconnect" it. */
+export async function disconnectBrand(companyId: string): Promise<{ ok: boolean; message: string }> {
+  await assertSuperuser();
+  const existing = await companySocialAccountsRepo.findByCompanyId(companyId);
+  const metricoolRows = existing.filter((row) => (METRICOOL_PLATFORMS as readonly string[]).includes(row.platform));
+  if (metricoolRows.length === 0) {
+    return { ok: false, message: "This company has no linked Metricool brand." };
+  }
+  await companySocialAccountsRepo.deleteByCompanyIdAndPlatforms(companyId, [...METRICOOL_PLATFORMS]);
+  return { ok: true, message: "Metricool brand disconnected from this company." };
+}

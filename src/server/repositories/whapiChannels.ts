@@ -110,3 +110,32 @@ export async function acknowledgeManualCheck(companyId: string): Promise<WhapiCh
     .returning();
   return row;
 }
+
+/** CRM-side disconnect only — deliberately never calls Whapi's API and never
+ * clears channelId/apiUrl/encryptedToken/encryptedWebhookSecret, since the
+ * real channel stays alive and billed on Whapi's side (the user's explicit
+ * choice: this is a "stop routing through it" flag, not a deprovision). The
+ * WHERE clause re-checking status='ACTIVE' is the same race-closer pattern
+ * as claimForRetry — only a row that's actually active can be disconnected,
+ * so a double-click can't "disconnect" an already-disconnected or
+ * never-created channel into some new state. */
+export async function markDisconnected(companyId: string): Promise<WhapiChannel | undefined> {
+  const [row] = await getDb()
+    .update(whapiChannels)
+    .set({ status: "DISCONNECTED", updatedAt: new Date() })
+    .where(and(eq(whapiChannels.companyId, companyId), eq(whapiChannels.status, "ACTIVE")))
+    .returning();
+  return row;
+}
+
+/** The inverse of markDisconnected — flips a DISCONNECTED row straight back
+ * to ACTIVE, no Whapi API call needed, since the channel's real
+ * apiUrl/token/webhook secret were never touched by disconnecting. */
+export async function markReconnected(companyId: string): Promise<WhapiChannel | undefined> {
+  const [row] = await getDb()
+    .update(whapiChannels)
+    .set({ status: "ACTIVE", updatedAt: new Date() })
+    .where(and(eq(whapiChannels.companyId, companyId), eq(whapiChannels.status, "DISCONNECTED")))
+    .returning();
+  return row;
+}

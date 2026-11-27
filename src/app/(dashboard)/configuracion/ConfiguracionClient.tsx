@@ -51,6 +51,9 @@ import {
   retryWhapiChannelCreationAction,
   confirmNoWhapiChannelWasCreatedAction,
   getLiveWhapiChannelStatusAction,
+  disconnectWhapiChannelAction,
+  reconnectWhapiChannelAction,
+  disconnectMetricoolBrandAction,
   getWhapiQrAction,
   getGoogleAuthorizationUrlAction,
   getGoogleEmailAccountsForCompanyAction,
@@ -833,6 +836,8 @@ function CompanyMetricoolStatus({
   const [checking, setChecking] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [live, setLive] = useState<{ instagramConnected: boolean; facebookConnected: boolean } | undefined>();
 
@@ -878,6 +883,20 @@ function CompanyMetricoolStatus({
     window.open(result.link, "_blank", "noopener,noreferrer");
   }
 
+  async function handleDisconnect() {
+    setDisconnecting(true);
+    setError(undefined);
+    const result = await disconnectMetricoolBrandAction(companyId);
+    setDisconnecting(false);
+    setDisconnectConfirmOpen(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setBlogId(null);
+    setLive(undefined);
+  }
+
   return (
     <div className="flex flex-col gap-2 border-t border-border pt-3">
       <div className="flex items-center justify-between gap-2">
@@ -916,9 +935,36 @@ function CompanyMetricoolStatus({
           <Button type="button" size="sm" variant="outline" disabled={checking} onClick={handleCheckStatus}>
             {checking ? t("Checking...", "Comprobando...") : t("Check status", "Comprobar estado")}
           </Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => setDisconnectConfirmOpen(true)}>
+            {t("Disconnect", "Desconectar")}
+          </Button>
         </div>
       )}
       {error && <p className="text-[12px] text-danger">{error}</p>}
+
+      <Modal
+        open={disconnectConfirmOpen}
+        onClose={() => (disconnecting ? undefined : setDisconnectConfirmOpen(false))}
+        title={t("Disconnect Metricool brand?", "¿Desconectar marca de Metricool?")}
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-[13.5px] leading-6 text-text-secondary">
+            {t(
+              `This unlinks ${companyName} from its Metricool brand in GrowthOn only — the brand itself stays intact in Metricool and can be re-linked later via "Link existing brand."`,
+              `Esto desvincula a ${companyName} de su marca de Metricool solo en GrowthOn — la marca en sí permanece intacta en Metricool y puede volver a vincularse luego mediante "Vincular marca existente".`
+            )}
+          </p>
+          {error && <p className="text-[13px] text-danger">{error}</p>}
+          <div className="flex justify-end gap-3">
+            <Button variant="outline" onClick={() => setDisconnectConfirmOpen(false)} disabled={disconnecting}>
+              {t("Cancel", "Cancelar")}
+            </Button>
+            <Button onClick={handleDisconnect} disabled={disconnecting}>
+              {disconnecting ? t("Disconnecting...", "Desconectando...") : t("Disconnect", "Desconectar")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <LinkMetricoolBrandModal
         open={linkOpen}
@@ -1043,6 +1089,9 @@ function CompanyWhapiStatus({ companyId, initialStatus }: { companyId: string; i
   const [qrOpen, setQrOpen] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [live, setLive] = useState<{ connected: boolean } | undefined>();
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   async function handleCreate() {
     setCreating(true);
@@ -1097,7 +1146,34 @@ function CompanyWhapiStatus({ companyId, initialStatus }: { companyId: string; i
     }
   }
 
-  const badgeTone = status === "ACTIVE" ? (live?.connected ? "green" : "amber") : status === "NONE" ? "gray" : "red";
+  async function handleDisconnect() {
+    setDisconnecting(true);
+    setError(undefined);
+    const result = await disconnectWhapiChannelAction(companyId);
+    setDisconnecting(false);
+    setDisconnectConfirmOpen(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setStatus("DISCONNECTED");
+    setLive(undefined);
+  }
+
+  async function handleReconnect() {
+    setReconnecting(true);
+    setError(undefined);
+    const result = await reconnectWhapiChannelAction(companyId);
+    setReconnecting(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setStatus("ACTIVE");
+  }
+
+  const badgeTone =
+    status === "ACTIVE" ? (live?.connected ? "green" : "amber") : status === "NONE" || status === "DISCONNECTED" ? "gray" : "red";
   const badgeLabel =
     status === "ACTIVE"
       ? live
@@ -1111,7 +1187,9 @@ function CompanyWhapiStatus({ companyId, initialStatus }: { companyId: string; i
           ? t("Needs manual check", "Requiere verificación manual")
           : status === "FAILED"
             ? t("Failed", "Falló")
-            : t("Not created", "No creado");
+            : status === "DISCONNECTED"
+              ? t("Disconnected", "Desconectado")
+              : t("Not created", "No creado");
 
   return (
     <div className="flex flex-col gap-2 border-t border-border pt-3">
@@ -1160,9 +1238,52 @@ function CompanyWhapiStatus({ companyId, initialStatus }: { companyId: string; i
           <Button type="button" size="sm" variant="outline" disabled={checking} onClick={handleCheckStatus}>
             {checking ? t("Checking...", "Comprobando...") : t("Check status", "Comprobar estado")}
           </Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => setDisconnectConfirmOpen(true)}>
+            {t("Disconnect", "Desconectar")}
+          </Button>
+        </div>
+      )}
+
+      {status === "DISCONNECTED" && (
+        <div className="flex flex-col gap-2">
+          <p className="text-[12px] text-text-secondary">
+            {t(
+              "This company's WhatsApp channel is disconnected from GrowthOn — the real channel is still active on Whapi.",
+              "El canal de WhatsApp de esta empresa está desconectado de GrowthOn — el canal real sigue activo en Whapi."
+            )}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={reconnecting} onClick={handleReconnect}>
+              {reconnecting ? t("Reconnecting...", "Reconectando...") : t("Reconnect", "Reconectar")}
+            </Button>
+          </div>
         </div>
       )}
       {error && <p className="text-[12px] text-danger">{error}</p>}
+
+      <Modal
+        open={disconnectConfirmOpen}
+        onClose={() => (disconnecting ? undefined : setDisconnectConfirmOpen(false))}
+        title={t("Disconnect WhatsApp channel?", "¿Desconectar canal de WhatsApp?")}
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-[13.5px] leading-6 text-text-secondary">
+            {t(
+              "This stops GrowthOn from routing messages through this company's WhatsApp channel. The real channel stays active and billed on Whapi — this does not cancel it. You can reconnect from here at any time.",
+              "Esto detiene el enrutamiento de mensajes de GrowthOn a través del canal de WhatsApp de esta empresa. El canal real permanece activo y facturado en Whapi — esto no lo cancela. Puedes reconectarlo desde aquí en cualquier momento."
+            )}
+          </p>
+          {error && <p className="text-[13px] text-danger">{error}</p>}
+          <div className="flex justify-end gap-3">
+            <Button variant="outline" onClick={() => setDisconnectConfirmOpen(false)} disabled={disconnecting}>
+              {t("Cancel", "Cancelar")}
+            </Button>
+            <Button onClick={handleDisconnect} disabled={disconnecting}>
+              {disconnecting ? t("Disconnecting...", "Desconectando...") : t("Disconnect", "Desconectar")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <WhapiQrModal open={qrOpen} companyId={companyId} onClose={() => setQrOpen(false)} />
     </div>
