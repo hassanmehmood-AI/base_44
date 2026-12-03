@@ -155,6 +155,26 @@ declare global {
       // drop) never wraps them a second time, which would otherwise fire
       // our own React state updates twice per real event.
       __growthOnWired?: boolean;
+      // The REAL phone API object (Zadarma's ZadarmaWebphoneAPI instance,
+      // also exposed as window.zdrmWebPhone). Verified against Zadarma's
+      // current widget v8 code (widget.min.js / widget-api.min.js,
+      // Last-Modified 2026-07-30): zdrmWebrtcPhoneInterface itself has NO
+      // `reg`/`call`/`cancel`/`micSwitch` methods — its constructor does
+      // `apiWidget = new ZadarmaWebphoneAPI; apiWidget.init(o);
+      // apiWidget.reg(o.sip)`, and those methods live here. `errorCode`/
+      // `errorText` are set by the API whenever Zadarma refuses something
+      // (e.g. a domain/key/extension problem).
+      apiWidget?: {
+        reg?: (sip: string) => unknown;
+        call?: (number: string) => unknown;
+        answer?: () => unknown;
+        cancel?: () => unknown;
+        finishCall?: () => unknown;
+        micSwitch?: (state: "on" | "off") => unknown;
+        errorCode?: unknown;
+        errorText?: unknown;
+        [key: string]: unknown;
+      };
       [key: string]: unknown;
     };
   }
@@ -262,32 +282,55 @@ function hideDefaultWidgetUi() {
  * confirms it doesn't exist at all) — this is the detail needed to tell
  * "the object never got created" apart from "it exists but something else
  * is different about it," without needing DevTools. */
+/** Zadarma's own refusal reason, if its API recorded one (set by its
+ * internal setErrorCallback — e.g. a domain/key/extension problem reported
+ * by Zadarma's servers). Returns a short "code: text" string, or null.
+ * Never includes the key: Zadarma's errorText is a human message. */
+function getZadarmaApiError(): string | null {
+  const api = window.zdrmWPhI?.apiWidget;
+  if (!api) return null;
+  const code = api.errorCode;
+  const text = api.errorText;
+  if (!code && !text) return null;
+  const parts = [code ? String(code) : null, text ? String(text) : null].filter(Boolean);
+  return parts.join(": ");
+}
+
 function waitForRegMethod(timeoutMs = 20000): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     let lastLoggedSecond = -1;
     const check = () => {
-      if (window.zdrmWPhI?.reg) {
-        log("zdrmWPhI.reg became available", { waitedMs: Date.now() - start });
+      // The real API object (see the apiWidget type above) — NOT
+      // window.zdrmWPhI.reg, which doesn't exist in Zadarma's widget v8, so
+      // waiting for it could only ever time out.
+      if (window.zdrmWPhI?.apiWidget?.reg) {
+        log("zdrmWPhI.apiWidget.reg became available", { waitedMs: Date.now() - start });
         resolve();
+        return;
+      }
+      const zadarmaError = getZadarmaApiError();
+      if (zadarmaError) {
+        log("Zadarma reported an error while initializing", { zadarmaError });
+        reject(new Error(`Zadarma refused browser calling — ${zadarmaError}`));
         return;
       }
       const elapsed = Date.now() - start;
       const elapsedSeconds = Math.floor(elapsed / 2000);
       if (elapsedSeconds !== lastLoggedSecond) {
         lastLoggedSecond = elapsedSeconds;
-        log("still waiting for zdrmWPhI.reg...", {
+        log("still waiting for zdrmWPhI.apiWidget.reg...", {
           elapsedMs: elapsed,
           zdrmWPhIExists: typeof window.zdrmWPhI !== "undefined",
-          zdrmWPhIKeys: window.zdrmWPhI ? Object.keys(window.zdrmWPhI) : null,
+          apiWidgetExists: Boolean(window.zdrmWPhI?.apiWidget),
           zadarmaWidgetFnExists: typeof window.zadarmaWidgetFn === "function",
         });
       }
       if (elapsed > timeoutMs) {
-        log("timed out waiting for zdrmWPhI.reg", {
+        log("timed out waiting for zdrmWPhI.apiWidget.reg", {
           elapsedMs: elapsed,
           zdrmWPhIExists: typeof window.zdrmWPhI !== "undefined",
-          zdrmWPhIKeys: window.zdrmWPhI ? Object.keys(window.zdrmWPhI) : null,
+          apiWidgetExists: Boolean(window.zdrmWPhI?.apiWidget),
           zdrmWebPhoneExists: typeof window.zdrmWebPhone !== "undefined",
         });
         reject(new Error("Zadarma's widget API didn't finish initializing in time."));
@@ -339,7 +382,7 @@ function ensureWidgetScriptsLoaded(sip: string, key: string, lang: string): Prom
       })
       .then(() => waitForRegMethod())
       .then(() => {
-        log("widget API ready (zdrmWPhI.reg exists)");
+        log("widget API ready (zdrmWPhI.apiWidget.reg exists)");
       })
       .catch((e) => {
         widgetLoadPromise = null;
@@ -503,11 +546,25 @@ export function ZadarmaPhoneProvider({
     registrationConfirmedRef.current = false;
     sustainedTrueCountRef.current = 0;
     regCalledAtRef.current = Date.now();
-    log("calling zdrmWPhI.reg()", { sip: result.sip });
+    // Zadarma's widget already calls apiWidget.reg(sip) itself while it
+    // initializes; calling it again here is a verified no-op for the same
+    // SIP login (its reg() only opens a new push socket when the sipId
+    // changes), and keeps the explicit call the live 2026-11-14 testing
+    // found necessary.
+    log("calling zdrmWPhI.apiWidget.reg()", { sip: result.sip });
     try {
-      window.zdrmWPhI?.reg?.(result.sip);
+      const regResult = window.zdrmWPhI?.apiWidget?.reg?.(result.sip);
+      // The API returns its error text (a string) instead of registering
+      // when it is in an error state.
+      const zadarmaError = getZadarmaApiError() ?? (typeof regResult === "string" ? regResult : null);
+      if (zadarmaError) {
+        log("zdrmWPhI.apiWidget.reg() refused", { zadarmaError });
+        setStatus("unavailable");
+        setUnavailableReason(`Zadarma refused browser calling — ${zadarmaError}`);
+        return;
+      }
     } catch (e) {
-      log("zdrmWPhI.reg() threw synchronously", { error: e instanceof Error ? e.message : String(e) });
+      log("zdrmWPhI.apiWidget.reg() threw synchronously", { error: e instanceof Error ? e.message : String(e) });
       setStatus("unavailable");
       setUnavailableReason("Zadarma's widget rejected the registration attempt.");
       return;
@@ -610,13 +667,16 @@ export function ZadarmaPhoneProvider({
           sustainedTrueCountRef.current = 0;
         }
 
-        if (regCalledAtRef.current && Date.now() - regCalledAtRef.current > REGISTRATION_TIMEOUT_MS) {
-          log("registration not confirmed within timeout", { elapsedMs: Date.now() - regCalledAtRef.current });
+        const zadarmaError = getZadarmaApiError();
+        if (zadarmaError || (regCalledAtRef.current && Date.now() - regCalledAtRef.current > REGISTRATION_TIMEOUT_MS)) {
+          log("registration not confirmed", { elapsedMs: regCalledAtRef.current ? Date.now() - regCalledAtRef.current : null, zadarmaError });
           if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
           pollIntervalRef.current = null;
           setStatus("unavailable");
           setUnavailableReason(
-            "Zadarma didn't confirm SIP registration in time. This can happen even when the connection looks fine from the browser's side — check the extension's online status in Zadarma's dashboard, or try reloading."
+            zadarmaError
+              ? `Zadarma refused browser calling — ${zadarmaError}`
+              : "Zadarma didn't confirm SIP registration in time. This can happen even when the connection looks fine from the browser's side — check the extension's online status in Zadarma's dashboard, or try reloading."
           );
         }
         return;
@@ -674,7 +734,21 @@ export function ZadarmaPhoneProvider({
       if (status !== "ready") return false;
       log("placeCall invoked", { numberLength: number.length });
       try {
-        window.zdrmWPhI?.call?.(number);
+        // apiWidget.call — zdrmWPhI.call doesn't exist in widget v8 (the
+        // old optional-chained call silently did nothing). The API returns
+        // its error text (a string) when in an error state, and `false`
+        // when the phone isn't registered.
+        const callResult = window.zdrmWPhI?.apiWidget?.call?.(number);
+        if (typeof callResult === "string" || callResult === false || !window.zdrmWPhI?.apiWidget?.call) {
+          log("placeCall refused by Zadarma's widget", {
+            apiAvailable: Boolean(window.zdrmWPhI?.apiWidget?.call),
+            refusedWithError: typeof callResult === "string",
+            notRegistered: callResult === false,
+          });
+          const zadarmaError = getZadarmaApiError();
+          if (zadarmaError) setUnavailableReason(`Zadarma refused the call — ${zadarmaError}`);
+          return false;
+        }
         return true;
       } catch (e) {
         log("placeCall threw", { error: e instanceof Error ? e.message : String(e) });
@@ -686,7 +760,10 @@ export function ZadarmaPhoneProvider({
 
   const answerCall = useCallback(() => {
     try {
-      window.zdrmWPhI?.answer?.();
+      // zdrmWPhI.answer exists (it delegates to apiWidget.answer and also
+      // updates the hidden widget UI); fall back to the API directly.
+      if (window.zdrmWPhI?.answer) window.zdrmWPhI.answer();
+      else window.zdrmWPhI?.apiWidget?.answer?.();
     } catch {
       // Best-effort — if this silently does nothing, the agent still has
       // Zadarma's own hidden default widget registered, just without our
@@ -696,7 +773,7 @@ export function ZadarmaPhoneProvider({
 
   const rejectCall = useCallback(() => {
     try {
-      window.zdrmWPhI?.cancel?.();
+      window.zdrmWPhI?.apiWidget?.cancel?.();
     } catch {
       // See answerCall.
     }
@@ -707,7 +784,8 @@ export function ZadarmaPhoneProvider({
 
   const hangUp = useCallback(() => {
     try {
-      window.zdrmWPhI?.finishCall?.();
+      if (window.zdrmWPhI?.finishCall) window.zdrmWPhI.finishCall();
+      else window.zdrmWPhI?.apiWidget?.finishCall?.();
     } catch {
       // See answerCall.
     }
@@ -721,7 +799,7 @@ export function ZadarmaPhoneProvider({
     setMuted((prev) => {
       const next = !prev;
       try {
-        window.zdrmWPhI?.micSwitch?.(next ? "off" : "on");
+        window.zdrmWPhI?.apiWidget?.micSwitch?.(next ? "off" : "on");
       } catch {
         // See answerCall.
       }
