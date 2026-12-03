@@ -59,6 +59,7 @@ function ZadarmaCallBar() {
     mic_denied: t("Browser calling couldn't access your microphone:", "Las llamadas desde el navegador no pudieron acceder a tu micrófono:"),
     connecting: t("Setting up browser calling...", "Configurando llamadas desde el navegador..."),
     ready: t("Browser calling is ready — use the Call button on a lead.", "Las llamadas desde el navegador están listas — usa el botón Llamar en un cliente."),
+    dialing: t("Calling… waiting for the other side to answer.", "Llamando… esperando a que contesten."),
     on_call: t("Call in progress.", "Llamada en curso."),
     incoming: t("Incoming call", "Llamada entrante"),
   };
@@ -79,6 +80,14 @@ function ZadarmaCallBar() {
           </Button>
           <Button size="sm" variant="outline" onClick={rejectCall}>
             {t("Reject", "Rechazar")}
+          </Button>
+        </div>
+      )}
+
+      {status === "dialing" && (
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={hangUp}>
+            {t("Cancel call", "Cancelar llamada")}
           </Button>
         </div>
       )}
@@ -387,6 +396,13 @@ function CallWorkspace({
   // mistakenly attributed to whichever contact happens to be selected here.
   useEffect(() => {
     if (!viaBrowser || !phone) return;
+    if (phone.status === "dialing") {
+      // Zadarma confirmed the call is really dialing/ringing — not a stall.
+      // Replace the short "did it start at all?" timer with a long safety
+      // limit; normally Zadarma ends an unanswered call by itself first.
+      armStallTimeout(DIALING_TIMEOUT_MS);
+      return;
+    }
     if (phone.status === "on_call" || phone.status === "incoming") {
       waitingForBrowserConnectRef.current = false;
       if (stallTimeoutRef.current) {
@@ -396,6 +412,13 @@ function CallWorkspace({
       setState("in_call");
       startTimerIfNeeded();
     } else if (phone.status === "ready" && (state === "in_call" || state === "requesting")) {
+      // The call ended (answered-then-hung-up, unanswered, or failed) —
+      // the safety timer must not fire afterwards and overwrite this.
+      waitingForBrowserConnectRef.current = false;
+      if (stallTimeoutRef.current) {
+        clearTimeout(stallTimeoutRef.current);
+        stallTimeoutRef.current = null;
+      }
       stopTimer();
       setState("ended");
     }
@@ -403,6 +426,8 @@ function CallWorkspace({
   }, [phone?.status, viaBrowser]);
 
   const STALL_TIMEOUT_MS = 15000;
+  /** Safety limit once Zadarma reports the call as dialing/ringing. */
+  const DIALING_TIMEOUT_MS = 90000;
 
   /** `.call()` can report success (placeCall() returns true) while the
    * underlying library silently does nothing — a real, documented Zadarma
@@ -411,22 +436,32 @@ function CallWorkspace({
    * at "Calling in browser..." forever, with no error and no way out. This
    * fires once, STALL_TIMEOUT_MS after a browser-call attempt, and only
    * acts if the call never actually connected in that window. */
-  function armStallTimeout() {
+  function armStallTimeout(timeoutMs: number = STALL_TIMEOUT_MS) {
     if (stallTimeoutRef.current) clearTimeout(stallTimeoutRef.current);
     waitingForBrowserConnectRef.current = true;
     stallTimeoutRef.current = setTimeout(() => {
       if (!waitingForBrowserConnectRef.current) return; // already connected or ended — nothing to do
       waitingForBrowserConnectRef.current = false;
+      // Stop a call that is still dialing after the long safety limit, so
+      // it can't keep ringing in the background after we've given up on it.
+      if (phone?.status === "dialing") phone.hangUp();
+      // Zadarma's own reason, when it recorded one, is far more useful than
+      // a generic message (e.g. a refused domain or SIP error).
+      const zadarmaError = phone?.getZadarmaError() ?? null;
       setError(
-        t(
-          "The browser call didn't connect. This can happen if the calling session wasn't fully ready yet.",
-          "La llamada por navegador no se conectó. Esto puede ocurrir si la sesión de llamadas aún no estaba completamente lista."
-        )
+        zadarmaError
+          ? t(`The browser call didn't connect — Zadarma: ${zadarmaError}`, `La llamada por navegador no se conectó — Zadarma: ${zadarmaError}`)
+          : timeoutMs > STALL_TIMEOUT_MS
+            ? t("The call wasn't answered.", "La llamada no fue contestada.")
+            : t(
+                "The browser call didn't start. This can happen if the calling session wasn't fully ready yet.",
+                "La llamada por navegador no se inició. Esto puede ocurrir si la sesión de llamadas aún no estaba completamente lista."
+              )
       );
       setOfferCallbackFallback(true);
       setViaBrowser(false);
       setState("idle");
-    }, STALL_TIMEOUT_MS);
+    }, timeoutMs);
   }
 
   /** The explicit, agent-chosen action after a detected stall — never
@@ -457,6 +492,10 @@ function CallWorkspace({
 
   const assignedNumber = callingStatus?.number ?? null;
   const browserCallReady = phone?.status === "ready";
+  // For the "Browser call" badge only: stays on while a browser call is
+  // dialing or connected (status is then no longer "ready").
+  const browserCallActive = phone?.status === "ready" || phone?.status === "dialing" || phone?.status === "on_call";
+  const browserDialing = state === "requesting" && viaBrowser && phone?.status === "dialing";
   const canCall = zadarmaConfigured && !!assignedNumber && !!contact.phone;
 
   async function handleStartCall() {
@@ -527,7 +566,9 @@ function CallWorkspace({
       ? t("Ready to call", "Listo para llamar")
       : state === "requesting"
         ? viaBrowser
-          ? t("Calling in browser...", "Llamando desde el navegador...")
+          ? phone?.status === "dialing"
+            ? t("Ringing… waiting for an answer", "Sonando… esperando respuesta")
+            : t("Calling in browser...", "Llamando desde el navegador...")
           : t("Requesting callback...", "Solicitando llamada...")
         : state === "in_call"
           ? t("Call in progress", "Llamada en curso")
@@ -549,8 +590,8 @@ function CallWorkspace({
         {assignedNumber ? (
           <>
             <p className="text-[14px] font-semibold text-text-primary">{assignedNumber}</p>
-            <Badge tone={browserCallReady ? "green" : "gray"}>
-              {browserCallReady ? t("Browser call", "Llamada por navegador") : t("Phone callback", "Llamada de retorno")}
+            <Badge tone={browserCallActive ? "green" : "gray"}>
+              {browserCallActive ? t("Browser call", "Llamada por navegador") : t("Phone callback", "Llamada de retorno")}
             </Badge>
           </>
         ) : (
@@ -576,7 +617,7 @@ function CallWorkspace({
       )}
 
       <div className="flex flex-col items-center gap-3">
-        {state === "in_call" ? (
+        {state === "in_call" || browserDialing ? (
           <button
             onClick={handleEndCall}
             aria-label={t("End call", "Finalizar llamada")}

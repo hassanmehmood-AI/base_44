@@ -61,6 +61,7 @@ export type ZadarmaPhoneStatus =
   | "mic_denied" // credential obtained, but getUserMedia rejected — see unavailableReason for the REAL browser-reported reason (not necessarily an actual permission denial; could be no device, device busy, etc.)
   | "connecting" // credential obtained, widget scripts loading / registering — not yet confirmed
   | "ready" // registration heuristically confirmed, idle, can place/receive calls
+  | "dialing" // an outgoing browser call was placed and is dialing/ringing (Zadarma callState "outgoing"), not yet answered
   | "on_call" // a call is genuinely connected — see module comment on 'confirmed'
   | "incoming"; // a call is ringing, not yet answered
 
@@ -78,6 +79,10 @@ export type ZadarmaPhoneContextValue = {
   rejectCall: () => void;
   hangUp: () => void;
   toggleMute: () => void;
+  /** Zadarma's own refusal reason ("code: text"), if its API recorded one —
+   * shown to the agent when a browser call fails, instead of a generic
+   * message. Null when Zadarma reported nothing. */
+  getZadarmaError: () => string | null;
 };
 
 const ZadarmaPhoneContext = createContext<ZadarmaPhoneContextValue | null>(null);
@@ -128,7 +133,13 @@ declare global {
     // Confirmed-real fields on the underlying phone-state object (see
     // module comment) — typed loosely (unknown) since nothing beyond these
     // two fields was ever confirmed to exist.
-    zdrmWebPhone?: { unreg_flag?: boolean; talking?: number; [key: string]: unknown };
+    // `callState` (verified in Zadarma's widget-api v8): "outgoing" while an
+    // outgoing call dials/rings, "incoming" while an incoming call rings,
+    // "talking" once a call is connected (set on the SIP session's
+    // 'confirmed'), "canceling" while hanging up, "" when idle/ended/failed.
+    // Unlike `talking` (only set to 1 when ANSWERING an incoming call), this
+    // tracks outgoing calls too.
+    zdrmWebPhone?: { unreg_flag?: boolean; talking?: number; callState?: string; [key: string]: unknown };
     // Best-effort wrapper/interface instance (see module comment) — every
     // access is optional-chained and wrapped in try/catch, never assumed
     // present.
@@ -431,6 +442,8 @@ export function ZadarmaPhoneProvider({
   // call ends — lets the talking-poll fallback know whether the authoritative
   // event already handled this call, so it never double-fires a transition.
   const confirmedByEventRef = useRef(false);
+  // Last seen window.zdrmWebPhone.callState — Phase 3a only reacts to changes.
+  const lastCallStateRef = useRef("");
 
   useEffect(() => {
     incomingNumberRef.current = incomingNumber;
@@ -697,7 +710,33 @@ export function ZadarmaPhoneProvider({
         return;
       }
 
-      // Phase 3: call-state FALLBACK only — the getStatusMessage/
+      // Phase 3a: call state from Zadarma's own `callState` — the reliable
+      // signal for OUTGOING calls (the getStatusMessage hooks below can't
+      // fire, because Zadarma's API copies that callback once at init,
+      // before this file wraps it; and `talking` never becomes 1 for an
+      // outgoing call). Only acts on transitions, so it never fights the
+      // explicit hangUp/rejectCall state updates.
+      const callState = typeof phone.callState === "string" ? phone.callState : "";
+      const previousCallState = lastCallStateRef.current;
+      if (callState !== previousCallState) {
+        lastCallStateRef.current = callState;
+        log("callState changed", { from: previousCallState, to: callState });
+        if (callState === "outgoing") {
+          setStatus((prev) => (prev === "on_call" || prev === "incoming" ? prev : "dialing"));
+        } else if (callState === "incoming") {
+          setStatus((prev) => (prev === "on_call" ? prev : "incoming"));
+        } else if (callState === "talking") {
+          confirmedByEventRef.current = true;
+          setStatus("on_call");
+        } else if (callState === "" && previousCallState !== "") {
+          confirmedByEventRef.current = false;
+          setIncomingNumber(null);
+          setMuted(false);
+          setStatus("ready");
+        }
+      }
+
+      // Phase 3b: call-state FALLBACK only — the getStatusMessage/
       // callbackEndCall overrides above are the authoritative source for
       // call state (module comment point 3). This only acts if a call
       // appears active (`talking`) but the event hooks never fired —
@@ -808,7 +847,7 @@ export function ZadarmaPhoneProvider({
   }, []);
 
   return (
-    <ZadarmaPhoneContext.Provider value={{ status, unavailableReason, incomingNumber, muted, placeCall, answerCall, rejectCall, hangUp, toggleMute }}>
+    <ZadarmaPhoneContext.Provider value={{ status, unavailableReason, incomingNumber, muted, placeCall, answerCall, rejectCall, hangUp, toggleMute, getZadarmaError: getZadarmaApiError }}>
       {children}
     </ZadarmaPhoneContext.Provider>
   );
