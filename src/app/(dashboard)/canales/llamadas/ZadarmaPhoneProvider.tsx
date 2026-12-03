@@ -194,6 +194,34 @@ function loadScriptOnce(src: string): Promise<void> {
   });
 }
 
+/** `loader-phone-lib.js` is only a small loader: it appends six more script
+ * tags (socket.io, jssip, widget-api, widget, …) and returns immediately, so
+ * its `onload` fires long before those scripts have run. `zadarmaWidgetFn`
+ * (from loader-phone-fn.js) does `new zdrmWebrtcPhoneInterface(...)`, which
+ * only exists once the LAST of them (widget.min.js) has executed — calling it
+ * earlier throws "zdrmWebrtcPhoneInterface is not defined". That race shows
+ * up mostly on a cold browser cache (e.g. the first visit to a new domain).
+ * So: wait until that global really exists before invoking the widget. */
+function waitForWidgetInterface(timeoutMs = 20000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const check = () => {
+      if (typeof (window as unknown as { zdrmWebrtcPhoneInterface?: unknown }).zdrmWebrtcPhoneInterface === "function") {
+        log("zdrmWebrtcPhoneInterface available", { waitedMs: Date.now() - start });
+        resolve();
+        return;
+      }
+      if (Date.now() - start > timeoutMs) {
+        log("timed out waiting for zdrmWebrtcPhoneInterface", { elapsedMs: Date.now() - start });
+        reject(new Error("Zadarma's calling scripts didn't finish loading in time — check the connection (or a browser extension blocking my.zadarma.com) and reload the page."));
+        return;
+      }
+      setTimeout(check, 200);
+    };
+    check();
+  });
+}
+
 /** Zadarma's own default widget UI (drawn automatically as a side effect of
  * `zadarmaWidgetFn` — there is no confirmed, documented way to initialize
  * the underlying calling engine without it) gets visually hidden so this
@@ -290,6 +318,7 @@ function ensureWidgetScriptsLoaded(sip: string, key: string, lang: string): Prom
   if (!widgetLoadPromise) {
     log("loading widget scripts", { sip });
     widgetLoadPromise = loadScriptOnce(ZADARMA_WIDGET_LIB_URL)
+      .then(() => waitForWidgetInterface())
       .then(() => loadScriptOnce(ZADARMA_WIDGET_FN_URL))
       .then(() => {
         // A script tag firing `onload` only confirms the HTTP request
