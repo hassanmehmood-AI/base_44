@@ -951,8 +951,7 @@ export async function confirmNoZadarmaExtensionChargeAction(extensionRowId: stri
     const result = await zadarmaExtensionOnboardingService.confirmNoExtensionChargeOccurred(extensionRowId);
     if (!result.ok) return { error: result.message };
   } catch (e) {
-    if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
-    throw e;
+    return { error: safeExtensionErrorMessage(e) };
   }
   revalidatePath("/configuracion");
   return { ok: true };
@@ -963,8 +962,7 @@ export async function reassignZadarmaExtensionAction(extensionRowId: string, new
     const result = await zadarmaExtensionOnboardingService.reassignExtension(extensionRowId, newCompanyId, newUserId);
     if (!result.ok) return { error: result.message };
   } catch (e) {
-    if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
-    throw e;
+    return { error: safeExtensionErrorMessage(e) };
   }
   revalidatePath("/configuracion");
   return { ok: true };
@@ -975,8 +973,47 @@ export async function revokeZadarmaExtensionAction(extensionRowId: string): Prom
     const result = await zadarmaExtensionOnboardingService.revokeExtension(extensionRowId);
     if (!result.ok) return { error: result.message };
   } catch (e) {
-    if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
-    throw e;
+    return { error: safeExtensionErrorMessage(e) };
+  }
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+/** Error text that is safe to show in the browser. A drizzle query error's
+ * message embeds the SQL text and its bound parameters, so it is replaced
+ * with a generic message (the real error is logged server-side) rather than
+ * ever being sent to the client. */
+function safeExtensionErrorMessage(e: unknown): string {
+  if (e instanceof UnauthorizedError) return e.message;
+  if (e instanceof Error && !e.message.startsWith("Failed query:")) return e.message;
+  console.error("[zadarma extensions] unexpected error:", e);
+  return "Unexpected server error — nothing was changed. Please refresh and try again.";
+}
+
+/** "Delete SIP" — see zadarmaExtensionOnboarding.ts's unassignExtension:
+ * CRM-only (never calls Zadarma), keeps the extension row and its history,
+ * and only applies if the extension still has the company/agent the
+ * Superuser confirmed. */
+export async function unassignZadarmaExtensionAction(extensionRowId: string, expectedCompanyId: string, expectedUserId: string): Promise<ActionResult> {
+  try {
+    const result = await zadarmaExtensionOnboardingService.unassignExtension({ extensionRowId, expectedCompanyId, expectedUserId });
+    if (!result.ok) return { error: result.message };
+  } catch (e) {
+    return { error: safeExtensionErrorMessage(e) };
+  }
+  revalidatePath("/configuracion");
+  return { ok: true };
+}
+
+/** "Assign" for an UNASSIGNED extension — see
+ * zadarmaExtensionOnboarding.ts's assignUnassignedExtension: same company
+ * only, read-only Zadarma verification, never writes to Zadarma. */
+export async function assignZadarmaExtensionAction(extensionRowId: string, companyId: string, userId: string): Promise<ActionResult> {
+  try {
+    const result = await zadarmaExtensionOnboardingService.assignUnassignedExtension({ extensionRowId, companyId, userId });
+    if (!result.ok) return { error: result.message };
+  } catch (e) {
+    return { error: safeExtensionErrorMessage(e) };
   }
   revalidatePath("/configuracion");
   return { ok: true };
@@ -990,8 +1027,7 @@ export async function reactivateZadarmaExtensionAction(extensionRowId: string): 
     const result = await zadarmaExtensionOnboardingService.reactivateExtension(extensionRowId);
     if (!result.ok) return { error: result.message };
   } catch (e) {
-    if (e instanceof UnauthorizedError || e instanceof Error) return { error: e.message };
-    throw e;
+    return { error: safeExtensionErrorMessage(e) };
   }
   revalidatePath("/configuracion");
   return { ok: true };

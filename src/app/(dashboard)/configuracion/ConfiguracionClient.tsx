@@ -89,6 +89,8 @@ import {
   reassignZadarmaExtensionAction,
   revokeZadarmaExtensionAction,
   reactivateZadarmaExtensionAction,
+  unassignZadarmaExtensionAction,
+  assignZadarmaExtensionAction,
   type ZadarmaExtensionRow,
   type ZadarmaExtensionErrorReason,
 } from "./actions";
@@ -2523,6 +2525,7 @@ const EXTENSION_STATUS_LABEL: Record<string, { en: string; es: string }> = {
   FAILED: { en: "Failed", es: "Fallida" },
   FAILED_NEEDS_MANUAL_CHECK: { en: "Needs manual check", es: "Requiere revisión manual" },
   REVOKED: { en: "Revoked", es: "Revocada" },
+  UNASSIGNED: { en: "Unassigned — available to assign", es: "Sin asignar — disponible para asignar" },
 };
 
 /** Superuser-only SIP/PBX extension management — create/assign/reassign/
@@ -2555,6 +2558,12 @@ function ZadarmaExtensionsPanel({ companies }: { companies: Company[] }) {
   const [reassignCompanyId, setReassignCompanyId] = useState("");
   const [reassignAgentOptions, setReassignAgentOptions] = useState<{ id: string; fullName: string }[]>([]);
   const [reassignUserId, setReassignUserId] = useState("");
+  // "Delete SIP" (unassign) and "Assign" for an UNASSIGNED extension.
+  const [pendingUnassign, setPendingUnassign] = useState<ZadarmaExtensionRow | null>(null);
+  const [pendingAssign, setPendingAssign] = useState<ZadarmaExtensionRow | null>(null);
+  const [assignAgentOptions, setAssignAgentOptions] = useState<{ id: string; fullName: string }[]>([]);
+  const [assignUserId, setAssignUserId] = useState("");
+  const [loadingAssignAgents, setLoadingAssignAgents] = useState(false);
 
   // "Add Existing SIP" (Feature 1) — deliberately its own state, separate
   // from the "Create new" picker above, so the two flows never cross-talk
@@ -2752,6 +2761,61 @@ function ZadarmaExtensionsPanel({ companies }: { companies: Company[] }) {
     await refreshExtensions();
   }
 
+  function closeUnassignModal() {
+    setPendingUnassign(null);
+    setRowError(undefined);
+  }
+
+  /** "Delete SIP" — CRM-only unassignment (see unassignExtension). Sends the
+   * company/agent the Superuser is looking at, so the server refuses if the
+   * row changed in the meantime. Kept open on failure so the reason is seen. */
+  async function handleConfirmUnassign() {
+    if (!pendingUnassign?.companyId || !pendingUnassign.userId) return;
+    setBusyRowId(pendingUnassign.id);
+    setRowError(undefined);
+    const result = await unassignZadarmaExtensionAction(pendingUnassign.id, pendingUnassign.companyId, pendingUnassign.userId);
+    setBusyRowId(null);
+    if (result.error) {
+      setRowError(result.error);
+      return;
+    }
+    setPendingUnassign(null);
+    await refreshExtensions();
+  }
+
+  function openAssign(row: ZadarmaExtensionRow) {
+    setPendingAssign(row);
+    setAssignUserId("");
+    setAssignAgentOptions([]);
+    setRowError(undefined);
+    if (!row.companyId) return;
+    setLoadingAssignAgents(true);
+    getZadarmaAssignableAgentsAction(row.companyId).then((r) => {
+      setLoadingAssignAgents(false);
+      setAssignAgentOptions(r.agents);
+      cacheAgents(r.agents);
+    });
+  }
+
+  function closeAssignModal() {
+    setPendingAssign(null);
+    setRowError(undefined);
+  }
+
+  async function handleConfirmAssign() {
+    if (!pendingAssign?.companyId || !assignUserId) return;
+    setBusyRowId(pendingAssign.id);
+    setRowError(undefined);
+    const result = await assignZadarmaExtensionAction(pendingAssign.id, pendingAssign.companyId, assignUserId);
+    setBusyRowId(null);
+    if (result.error) {
+      setRowError(result.error);
+      return;
+    }
+    setPendingAssign(null);
+    await refreshExtensions();
+  }
+
   async function handleConfirmReassign() {
     if (!pendingReassign) return;
     setBusyRowId(pendingReassign.id);
@@ -2872,6 +2936,25 @@ function ZadarmaExtensionsPanel({ companies }: { companies: Company[] }) {
                     {t("Reactivate", "Reactivar")}
                   </Button>
                 )}
+                {(ext.status === "ACTIVE" || ext.status === "REVOKED") && ext.userId && ext.companyId && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="text-danger"
+                    disabled={busyRowId === ext.id}
+                    onClick={() => {
+                      setRowError(undefined);
+                      setPendingUnassign(ext);
+                    }}
+                  >
+                    {t("Delete SIP", "Eliminar SIP")}
+                  </Button>
+                )}
+                {ext.status === "UNASSIGNED" && ext.companyId && (
+                  <Button size="sm" variant="outline" disabled={busyRowId === ext.id} onClick={() => openAssign(ext)}>
+                    {t("Assign", "Asignar")}
+                  </Button>
+                )}
               </div>
             </div>
           );
@@ -2957,6 +3040,83 @@ function ZadarmaExtensionsPanel({ companies }: { companies: Company[] }) {
               </Button>
               <Button onClick={handleConfirmReactivate} disabled={!!busyRowId}>
                 {busyRowId ? t("Reactivating...", "Reactivando...") : t("Confirm reactivate", "Confirmar reactivación")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={!!pendingUnassign} onClose={() => (busyRowId ? undefined : closeUnassignModal())} title={t("Delete this SIP assignment?", "¿Eliminar esta asignación SIP?")}>
+        {pendingUnassign && (
+          <div className="flex flex-col gap-4">
+            <p className="text-[13.5px] leading-6 text-text-secondary">
+              {t(
+                `This removes extension ${pendingUnassign.sipExtension} from ${pendingUnassign.userId ? (agentNameCache[pendingUnassign.userId] ?? "this agent") : "this agent"} in the CRM. The extension stays with ${companyName(pendingUnassign.companyId)} and becomes available to assign to another eligible agent of that company.`,
+                `Esto quita la extensión ${pendingUnassign.sipExtension} a ${pendingUnassign.userId ? (agentNameCache[pendingUnassign.userId] ?? "este agente") : "este agente"} en el CRM. La extensión sigue perteneciendo a ${companyName(pendingUnassign.companyId)} y queda disponible para asignarla a otro agente elegible de esa empresa.`
+              )}
+            </p>
+            <p className="text-[13px] leading-6 text-text-secondary">
+              {t(
+                "Nothing is changed on Zadarma: the extension is not deleted there, and its password, Caller ID and routing stay as they are. Call history and audit records are kept.",
+                "No se cambia nada en Zadarma: la extensión no se elimina allí, y su contraseña, identificador de llamada y enrutamiento se mantienen. El historial de llamadas y los registros de auditoría se conservan."
+              )}
+            </p>
+            {pendingUnassign.status === "ACTIVE" && (
+              <p className="rounded-lg bg-warning-50 px-3 py-2 text-[12.5px] leading-5 text-warning-700">
+                {t(
+                  "Warning: this extension is ACTIVE. A call or browser SIP session already in progress cannot be detected or ended from here and may continue until it finishes. The agent won't be able to start new browser calls. Any phone or softphone configured with this extension's SIP credentials keeps working on Zadarma, because the password is not changed.",
+                  "Atención: esta extensión está ACTIVA. Una llamada o sesión SIP del navegador ya en curso no se puede detectar ni finalizar desde aquí y puede continuar hasta que termine. El agente no podrá iniciar nuevas llamadas desde el navegador. Cualquier teléfono o softphone configurado con las credenciales SIP de esta extensión seguirá funcionando en Zadarma, porque la contraseña no se cambia."
+                )}
+              </p>
+            )}
+            {pendingUnassign.status === "REVOKED" && (
+              <p className="rounded-lg bg-surface-muted px-3 py-2 text-[12.5px] leading-5 text-text-secondary">
+                {t(
+                  "This extension was revoked, which cleared its Caller ID on Zadarma. It can only be assigned again once its Caller ID on Zadarma matches the company's number — that requires a separate, explicitly authorized change on Zadarma.",
+                  "Esta extensión fue revocada, lo que eliminó su identificador de llamada en Zadarma. Solo podrá asignarse de nuevo cuando su identificador de llamada en Zadarma coincida con el número de la empresa — eso requiere un cambio separado y autorizado explícitamente en Zadarma."
+                )}
+              </p>
+            )}
+            {rowError && <p className="text-[13px] text-danger">{rowError}</p>}
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={closeUnassignModal} disabled={!!busyRowId}>
+                {t("Cancel", "Cancelar")}
+              </Button>
+              <Button onClick={handleConfirmUnassign} disabled={!!busyRowId}>
+                {busyRowId ? t("Removing...", "Eliminando...") : t("Confirm delete SIP", "Confirmar eliminación")}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal open={!!pendingAssign} onClose={() => (busyRowId ? undefined : closeAssignModal())} title={t("Assign this extension?", "¿Asignar esta extensión?")}>
+        {pendingAssign && (
+          <div className="flex flex-col gap-4">
+            <p className="text-[13.5px] leading-6 text-text-secondary">
+              {t(
+                `Assigns extension ${pendingAssign.sipExtension} to an agent of ${companyName(pendingAssign.companyId)}. Zadarma is only read, to confirm the extension still exists there and that its Caller ID matches this company's active number — nothing is written to Zadarma. If it doesn't match, assignment is refused.`,
+                `Asigna la extensión ${pendingAssign.sipExtension} a un agente de ${companyName(pendingAssign.companyId)}. Solo se lee Zadarma, para confirmar que la extensión sigue existiendo allí y que su identificador de llamada coincide con el número activo de esta empresa — no se escribe nada en Zadarma. Si no coincide, la asignación se rechaza.`
+              )}
+            </p>
+            <div>
+              <label className="mb-1.5 block text-[11px] font-semibold tracking-wide text-text-secondary">{t("AGENT", "AGENTE")}</label>
+              <Select className="w-64" value={assignUserId} onChange={(e) => setAssignUserId(e.target.value)} disabled={loadingAssignAgents}>
+                <option value="">{loadingAssignAgents ? t("Loading...", "Cargando...") : t("Select an agent...", "Selecciona un agente...")}</option>
+                {assignAgentOptions.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.fullName}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            {rowError && <p className="text-[13px] text-danger">{rowError}</p>}
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={closeAssignModal} disabled={!!busyRowId}>
+                {t("Cancel", "Cancelar")}
+              </Button>
+              <Button onClick={handleConfirmAssign} disabled={!!busyRowId || !assignUserId}>
+                {busyRowId ? t("Verifying...", "Verificando...") : t("Verify and assign", "Verificar y asignar")}
               </Button>
             </div>
           </div>

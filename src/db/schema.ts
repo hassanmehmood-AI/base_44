@@ -808,6 +808,43 @@ export const zadarmaExtensions = pgTable("zadarma_extensions", {
   uniqueIndex("zadarma_extensions_user_pending_active_idx").on(t.userId).where(sql`${t.status} in ('PENDING', 'ACTIVE')`),
 ]);
 
+/** Append-only assignment history for zadarma_extensions. Every CRM-side
+ * state change of an extension (activation, link, reassign, revoke,
+ * reactivate, unassign, assign) writes exactly one row here, in the SAME
+ * transaction as the extension update itself — so the history can never
+ * disagree with the row it describes. The application only ever INSERTs into
+ * this table (the repository exposes no update/delete).
+ *
+ * Besides being the audit trail, this is what lets call logging attribute a
+ * call that was already in progress when an extension was unassigned or
+ * reassigned to the agent who actually held the extension when that call
+ * started (see zadarmaCallEvents.ts's resolveExtensionHolderAt), instead of
+ * dropping it or crediting the next holder.
+ *
+ * extension_id is ON DELETE RESTRICT: an extension row that has history can
+ * never be hard-deleted out from under it. The user/company references are
+ * SET NULL, consistent with the rest of the schema, so deleting a user or
+ * company never fails because of old history rows. */
+export const zadarmaExtensionEvents = pgTable("zadarma_extension_events", {
+  id: id(),
+  extensionId: uuid("extension_id").notNull().references(() => zadarmaExtensions.id, { onDelete: "restrict" }),
+  // Snapshot of the SIP number at the time of the event — readable history
+  // even without a join.
+  sipExtension: text("sip_extension"),
+  // ACTIVATED | LINKED_EXISTING | REASSIGNED | REVOKED | REACTIVATED | UNASSIGNED | ASSIGNED
+  action: text("action").notNull(),
+  fromStatus: text("from_status"),
+  toStatus: text("to_status").notNull(),
+  fromUserId: uuid("from_user_id").references(() => users.id, { onDelete: "set null" }),
+  toUserId: uuid("to_user_id").references(() => users.id, { onDelete: "set null" }),
+  fromCompanyId: uuid("from_company_id").references(() => companies.id, { onDelete: "set null" }),
+  toCompanyId: uuid("to_company_id").references(() => companies.id, { onDelete: "set null" }),
+  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (t) => [
+  index("zadarma_extension_events_extension_created_idx").on(t.extensionId, t.createdAt),
+]);
+
 export const calls = pgTable("calls", {
   id: id(),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "restrict" }),

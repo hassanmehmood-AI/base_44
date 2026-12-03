@@ -158,7 +158,7 @@ export async function processPendingCallEvents(limit = 25): Promise<{ attempted:
 async function processOneEvent(event: ZadarmaCallEvent): Promise<boolean> {
   const fields = event.rawPayload as Record<string, string | undefined>;
   if (event.eventType === "NOTIFY_END") return autoLogInboundCall(fields);
-  if (event.eventType === "NOTIFY_OUT_END") return autoLogOutboundCall(fields);
+  if (event.eventType === "NOTIFY_OUT_END") return autoLogOutboundCall(fields, event.receivedAt);
   return false;
 }
 
@@ -278,29 +278,89 @@ async function autoLogInboundCall(fields: Record<string, string | undefined>): P
   });
 }
 
+/** How far before the estimated call start an assignment change is still
+ * treated as "after" the call began. The estimate (webhook receipt time
+ * minus reported duration) can only run LATE — webhook delivery latency adds
+ * to it, never subtracts — so the window shifts attribution toward the
+ * holder at the earlier instant. Kept small because a reassignment within
+ * seconds of a call starting is rare. */
+export const CALL_START_SKEW_MS = 15_000;
+
+/** Call-start instant measured on ONE clock: the moment this CRM received
+ * NOTIFY_OUT_END minus the call's reported duration. Zadarma's own
+ * `call_start` field is a local-time string with no timezone, so comparing
+ * it against this CRM's UTC audit timestamps could be off by hours —
+ * deliberately not used for attribution. Exported for direct testing. */
+export function estimateCallStartedAt(receivedAt: Date, duration: string | undefined): Date {
+  const seconds = duration ? Number.parseInt(duration, 10) : 0;
+  const safeSeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  return new Date(receivedAt.getTime() - safeSeconds * 1000 - CALL_START_SKEW_MS);
+}
+
+type ExtensionHolderState = { status: string | null; userId: string | null; companyId: string | null };
+
+/** Who held an extension at instant `at`, from its append-only audit
+ * history (zadarma_extension_events, oldest first):
+ *   - the newest event at-or-before `at` → its "to" state;
+ *   - otherwise (every event is after `at`) → the first event's "from"
+ *     state, i.e. what the row looked like before any recorded change;
+ *   - no history at all (rows predating the audit table, never changed
+ *     since) → the row's current state, exactly the old behaviour.
+ * Returns the holder only if the extension was ACTIVE for a company at that
+ * instant — a call is never attributed to a revoked/unassigned state.
+ * Pure and exported for direct testing. */
+export function resolveExtensionHolderAt(
+  current: ExtensionHolderState,
+  events: { createdAt: Date; fromStatus: string | null; fromUserId: string | null; fromCompanyId: string | null; toStatus: string; toUserId: string | null; toCompanyId: string | null }[],
+  at: Date
+): { companyId: string; userId: string | null } | null {
+  let state: ExtensionHolderState = current;
+  if (events.length > 0) {
+    const sorted = [...events].sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime());
+    const before = sorted.filter((e) => e.createdAt.getTime() <= at.getTime());
+    if (before.length > 0) {
+      const last = before[before.length - 1];
+      state = { status: last.toStatus, userId: last.toUserId, companyId: last.toCompanyId };
+    } else {
+      const first = sorted[0];
+      state = { status: first.fromStatus, userId: first.fromUserId, companyId: first.fromCompanyId };
+    }
+  }
+  if (state.status !== "ACTIVE" || !state.companyId) return null;
+  return { companyId: state.companyId, userId: state.userId };
+}
+
 /** NOTIFY_OUT_END: `internal` is the agent's own SIP extension (not a phone
  * number) — resolved to a company via the extension this CRM itself
  * created in Phase 1 (zadarma_extensions), never a phone-number lookup,
  * since the Caller ID isn't one of this event's documented fields.
- * `destination` is the external party that was called. */
-async function autoLogOutboundCall(fields: Record<string, string | undefined>): Promise<boolean> {
+ * `destination` is the external party that was called.
+ *
+ * The company/agent are those that held the extension when the call
+ * STARTED (resolveExtensionHolderAt over its audit history), not merely its
+ * current state — so a call already in progress when the extension was
+ * unassigned ("Delete SIP") or reassigned is still logged, and credited to
+ * the agent who actually made it. */
+async function autoLogOutboundCall(fields: Record<string, string | undefined>, receivedAt: Date): Promise<boolean> {
   const internal = fields.internal;
   const destination = fields.destination;
   if (!internal || !destination) return false;
 
-  const extensions = await zadarmaExtensionsRepo.findAll();
-  const extension = extensions.find((e) => e.sipExtension === internal && e.status === "ACTIVE");
-  if (!extension?.companyId) return false;
+  const extension = await zadarmaExtensionsRepo.findBySipExtension(internal);
+  if (!extension) return false;
+  const events = await zadarmaExtensionsRepo.findEventsByExtensionId(extension.id);
+  const holder = resolveExtensionHolderAt(extension, events, estimateCallStartedAt(receivedAt, fields.duration));
+  if (!holder) return false;
 
   const callStart = fields.call_start ? new Date(fields.call_start) : new Date();
   return createCallFromMatch({
-    companyId: extension.companyId,
+    companyId: holder.companyId,
     counterpartNumber: destination,
     direction: "OUTBOUND",
     disposition: fields.disposition,
     duration: fields.duration,
     pbxCallId: fields.pbx_call_id ?? null,
     startedAt: Number.isNaN(callStart.getTime()) ? new Date() : callStart,
-    calledByUserId: extension.userId ?? undefined,
+    calledByUserId: holder.userId ?? undefined,
   });
 }

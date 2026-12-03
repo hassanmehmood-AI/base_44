@@ -37,8 +37,17 @@ async function assertSuperuser() {
   return session;
 }
 
-function isUniqueViolation(e: unknown): boolean {
-  return typeof e === "object" && e !== null && "code" in e && (e as { code?: string }).code === "23505";
+/** drizzle-orm (0.44+) wraps every driver error in a DrizzleQueryError whose
+ * own message embeds the full SQL text AND its bound parameters, with the
+ * original Postgres error on `.cause`. So the 23505 code must be looked for
+ * on the cause too — checking only the top-level error missed every real
+ * unique violation, letting it fall through as a raw error whose message
+ * (query + params) could reach the UI. Exported for direct testing. */
+export function isUniqueViolation(e: unknown): boolean {
+  for (let cur: unknown = e, depth = 0; cur && typeof cur === "object" && depth < 5; cur = (cur as { cause?: unknown }).cause, depth++) {
+    if ((cur as { code?: string }).code === "23505") return true;
+  }
+  return false;
 }
 
 /** Same classification as zadarmaNumberOnboarding.ts's isAmbiguousFailure:
@@ -72,6 +81,13 @@ export function classifyError(e: unknown): { reason: ZadarmaExtensionErrorReason
   if (e instanceof zadarmaProvider.ZadarmaAuthError) return { reason: "auth", message: e.message };
   if (e instanceof zadarmaProvider.ZadarmaRateLimitError) return { reason: "rate_limit", message: e.message };
   if (e instanceof zadarmaProvider.ZadarmaNetworkError) return { reason: "network", message: e.message };
+  // A drizzle query error's message embeds the SQL text and its bound
+  // parameters (which can include the encrypted SIP password) — never
+  // surface it; log it server-side instead.
+  if (e instanceof Error && e.message.startsWith("Failed query:")) {
+    console.error("[zadarma extensions] database error:", e);
+    return { reason: "error", message: "Unexpected database error — nothing was changed. Please refresh and try again." };
+  }
   if (e instanceof Error) return { reason: "error", message: e.message };
   return { reason: "error", message: "Unknown error." };
 }
@@ -187,7 +203,8 @@ export async function connectExistingExtension(input: {
   // than a raw unique-violation would.
   const alreadyLinked = await zadarmaExtensionsRepo.findBySipExtension(input.sipExtension);
   if (alreadyLinked) {
-    return { ok: false, reason: "already_linked", message: `Extension ${input.sipExtension} is already linked in this CRM (status: ${alreadyLinked.status}).` };
+    const hint = alreadyLinked.status === "UNASSIGNED" ? " It is currently unassigned — use its Assign action instead of linking it again." : "";
+    return { ok: false, reason: "already_linked", message: `Extension ${input.sipExtension} is already linked in this CRM (status: ${alreadyLinked.status}).${hint}` };
   }
   const agentExisting = await zadarmaExtensionsRepo.findActiveOrPendingByUserId(input.userId);
   if (agentExisting) {
@@ -254,7 +271,7 @@ export type CreateExtensionResult =
  * row. Shared by createExtensionForAgent (a fresh row) and retryCreate (a
  * row reclaimed from FAILED) — mirrors zadarmaNumberOnboarding.ts's
  * provisionClaimedRow precisely. */
-async function provisionClaimedRow(row: ZadarmaExtension, company: { id: string }): Promise<CreateExtensionResult> {
+async function provisionClaimedRow(row: ZadarmaExtension, company: { id: string }, actorUserId: string): Promise<CreateExtensionResult> {
   const activeNumber = await zadarmaNumbersRepo.findActiveByCompanyId(company.id);
   if (!activeNumber?.number) {
     await zadarmaExtensionsRepo.markFailed(row.id, "FAILED", "This company has no active Zadarma number to assign as Caller ID yet.");
@@ -276,7 +293,7 @@ async function provisionClaimedRow(row: ZadarmaExtension, company: { id: string 
       sipExtension: extension.number,
       sipPasswordEncrypted,
       callerIdNumber: activeNumber.number,
-    });
+    }, actorUserId);
     return { ok: true, sipExtension: extension.number };
   } catch (e) {
     const { reason, message } = classifyError(e);
@@ -335,13 +352,13 @@ export async function createExtensionForAgent(input: { companyId: string; userId
     throw e;
   }
 
-  return provisionClaimedRow(row, company);
+  return provisionClaimedRow(row, company, session.user.id);
 }
 
 /** Manual retry for a create that previously failed cleanly (status FAILED,
  * never FAILED_NEEDS_MANUAL_CHECK — see confirmNoChargeOccurred). */
 export async function retryCreateExtension(extensionRowId: string): Promise<CreateExtensionResult> {
-  await assertSuperuser();
+  const session = await assertSuperuser();
   const row = await zadarmaExtensionsRepo.claimForRetry(extensionRowId);
   if (!row || !row.companyId) {
     return { ok: false, reason: "error", message: "No retryable extension found — it may already be active, still in progress, or waiting on a manual check." };
@@ -350,7 +367,7 @@ export async function retryCreateExtension(extensionRowId: string): Promise<Crea
   if (!company) {
     return { ok: false, reason: "error", message: "This extension's company no longer exists." };
   }
-  return provisionClaimedRow(row, company);
+  return provisionClaimedRow(row, company, session.user.id);
 }
 
 /** The explicit, human action that unblocks retrying after an ambiguous
@@ -372,7 +389,7 @@ export type ReassignResult = { ok: true } | { ok: false; reason: ZadarmaExtensio
  * explicit Superuser confirmation at the UI layer before this is called —
  * see requirement #14. */
 export async function reassignExtension(extensionRowId: string, newCompanyId: string, newUserId: string): Promise<ReassignResult> {
-  await assertSuperuser();
+  const session = await assertSuperuser();
 
   const company = await companiesRepo.findById(newCompanyId);
   if (!company) throw new Error("Company not found.");
@@ -398,7 +415,7 @@ export async function reassignExtension(extensionRowId: string, newCompanyId: st
     return { ok: false, reason, message };
   }
 
-  const row = await zadarmaExtensionsRepo.reassign(extensionRowId, newCompanyId, newUserId, activeNumber.number);
+  const row = await zadarmaExtensionsRepo.reassign(extensionRowId, newCompanyId, newUserId, activeNumber.number, session.user.id);
   if (!row) return { ok: false, reason: "error", message: "Reassignment failed to save." };
   return { ok: true };
 }
@@ -513,7 +530,7 @@ export function evaluateReactivation(input: {
  * Caller ID check as a hard gate — see evaluateReactivation above. Browser
  * calling must never be silently re-enabled under an unverified Caller ID. */
 export async function reactivateExtension(extensionRowId: string): Promise<ReactivateExtensionResult> {
-  await assertSuperuser();
+  const session = await assertSuperuser();
 
   const current = await zadarmaExtensionsRepo.findById(extensionRowId);
   if (!current) {
@@ -585,7 +602,7 @@ export async function reactivateExtension(extensionRowId: string): Promise<React
   // decision.ok guarantees reportedCallerId is a real, non-ambiguous string
   // equal to companyActiveNumber — safe to persist as-is.
   try {
-    const row = await zadarmaExtensionsRepo.reactivate(extensionRowId, reportedCallerId as string);
+    const row = await zadarmaExtensionsRepo.reactivate(extensionRowId, reportedCallerId as string, session.user.id);
     if (!row) {
       return { ok: false, reason: "error", message: "Reactivation failed to save — the extension may no longer be revoked." };
     }
@@ -607,7 +624,7 @@ export type RevokeResult = { ok: true } | { ok: false; reason: ZadarmaExtensionE
  * from using it). Requires its own explicit Superuser confirmation at the
  * UI layer — see requirement #14. */
 export async function revokeExtension(extensionRowId: string): Promise<RevokeResult> {
-  await assertSuperuser();
+  const session = await assertSuperuser();
   const current = await zadarmaExtensionsRepo.findById(extensionRowId);
   if (!current || current.status !== "ACTIVE" || !current.sipExtension) {
     return { ok: false, reason: "error", message: "Extension not found, or it isn't an active provisioned extension." };
@@ -620,7 +637,259 @@ export async function revokeExtension(extensionRowId: string): Promise<RevokeRes
     return { ok: false, reason, message };
   }
 
-  const row = await zadarmaExtensionsRepo.markRevoked(extensionRowId);
+  const row = await zadarmaExtensionsRepo.markRevoked(extensionRowId, session.user.id);
   if (!row) return { ok: false, reason: "error", message: "Revoke failed to save." };
   return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// "Delete SIP" (unassign) and "Assign" — CRM-only. Neither function ever
+// calls a Zadarma WRITE endpoint: no Caller ID change, no password change, no
+// routing change. assignUnassignedExtension only uses the read-only, free,
+// never-gated listPbxExtensions()/getPbxExtensionInfo() calls to verify.
+// ---------------------------------------------------------------------------
+
+export type UnassignExtensionReason = "not_found" | "not_unassignable" | "stale" | "conflict" | ZadarmaExtensionErrorReason;
+export type UnassignExtensionResult = { ok: true; sipExtension: string } | { ok: false; reason: UnassignExtensionReason; message: string };
+
+/** Pure decision for unassignExtension — exported for direct testing.
+ * `expected*` is what the Superuser saw (and confirmed) in the UI; any
+ * difference from the row's current state means the screen is stale and the
+ * action is refused rather than applied to something else. */
+export function evaluateUnassign(input: {
+  row: Pick<ZadarmaExtension, "status" | "companyId" | "userId" | "sipExtension"> | undefined;
+  expectedCompanyId: string;
+  expectedUserId: string;
+}): { ok: true; status: "ACTIVE" | "REVOKED" } | { ok: false; reason: UnassignExtensionReason; message: string } {
+  const { row } = input;
+  if (!row) return { ok: false, reason: "not_found", message: "Extension not found." };
+  if ((row.status !== "ACTIVE" && row.status !== "REVOKED") || !row.sipExtension) {
+    return {
+      ok: false,
+      reason: "not_unassignable",
+      message: `Only an active or revoked extension can be unassigned (this one is ${row.status}).`,
+    };
+  }
+  if (!row.userId || !row.companyId) {
+    return { ok: false, reason: "not_unassignable", message: "This extension has no agent assigned — nothing to unassign." };
+  }
+  if (row.companyId !== input.expectedCompanyId || row.userId !== input.expectedUserId) {
+    return {
+      ok: false,
+      reason: "stale",
+      message: "This extension's company or agent changed since this page was loaded — nothing was changed. Refresh and try again.",
+    };
+  }
+  return { ok: true, status: row.status };
+}
+
+/** "Delete SIP" — removes the agent's SIP assignment in the CRM only.
+ *
+ * The row is never deleted: status → UNASSIGNED, user_id → NULL, and every
+ * other field (SIP number, stored encrypted password, Caller ID, company,
+ * creator) is kept. Historical calls/activities reference users and
+ * companies directly, never this row, so they are untouched. One audit event
+ * records who held it, who removed it, and when (in the same transaction).
+ *
+ * Effect on calling: zadarmaWebrtcAuth only mints keys for an ACTIVE row of
+ * the requesting agent, so the agent can no longer START browser calling.
+ * A WebRTC session or call already in progress can't be detected or ended
+ * from here — the UI warns about this before confirming — and a call that
+ * ends after this point is still attributed to this agent (see
+ * zadarmaCallEvents.ts's resolveExtensionHolderAt).
+ *
+ * Zadarma is not contacted at all. */
+export async function unassignExtension(input: {
+  extensionRowId: string;
+  expectedCompanyId: string;
+  expectedUserId: string;
+}): Promise<UnassignExtensionResult> {
+  const session = await assertSuperuser();
+
+  const current = await zadarmaExtensionsRepo.findById(input.extensionRowId);
+  const decision = evaluateUnassign({ row: current, expectedCompanyId: input.expectedCompanyId, expectedUserId: input.expectedUserId });
+  if (!decision.ok) return decision;
+
+  const row = await zadarmaExtensionsRepo.unassign(
+    input.extensionRowId,
+    { status: decision.status, companyId: input.expectedCompanyId, userId: input.expectedUserId },
+    session.user.id
+  );
+  if (!row) {
+    return {
+      ok: false,
+      reason: "conflict",
+      message: "This extension was changed by another request just now — nothing was unassigned. Refresh and try again.",
+    };
+  }
+  return { ok: true, sipExtension: row.sipExtension as string };
+}
+
+export type AssignExtensionReason =
+  | "not_found"
+  | "not_unassigned"
+  | "wrong_company"
+  | "not_assignable"
+  | "already_has_extension"
+  | "not_found_on_account"
+  | "caller_id_mismatch"
+  | "caller_id_ambiguous"
+  | "no_number"
+  | "conflict"
+  | ZadarmaExtensionErrorReason;
+export type AssignExtensionResult =
+  | { ok: true; sipExtension: string; callerIdNumber: string }
+  | { ok: false; reason: AssignExtensionReason; message: string };
+
+const NO_ZADARMA_CHANGE_NOTE =
+  "No Zadarma settings were changed. Correcting the Caller ID on Zadarma requires a separate, explicitly authorized change.";
+
+/** Cheap, local-only half of the assignment decision (no Zadarma call) —
+ * run first so a request refused for a reason this CRM already knows never
+ * spends a Zadarma API call. Exported for direct testing. */
+export function evaluateAssignmentLocal(input: {
+  row: Pick<ZadarmaExtension, "status" | "companyId" | "userId" | "sipExtension"> | undefined;
+  targetCompanyId: string;
+  agentAssignable: boolean;
+  agentAlreadyHasExtension: boolean;
+}): { ok: true } | { ok: false; reason: AssignExtensionReason; message: string } {
+  const { row } = input;
+  if (!row) return { ok: false, reason: "not_found", message: "Extension not found." };
+  if (row.status !== "UNASSIGNED" || row.userId !== null || !row.sipExtension) {
+    return { ok: false, reason: "not_unassigned", message: "Only an unassigned extension can be assigned this way — refresh, it may have changed." };
+  }
+  if (!row.companyId || row.companyId !== input.targetCompanyId) {
+    return {
+      ok: false,
+      reason: "wrong_company",
+      message: "An unassigned extension can only be assigned to an agent of the company it already belongs to.",
+    };
+  }
+  if (!input.agentAssignable) {
+    return { ok: false, reason: "not_assignable", message: "This user is not an active, assignable agent of this extension's company." };
+  }
+  if (input.agentAlreadyHasExtension) {
+    return { ok: false, reason: "already_has_extension", message: "This agent already has an extension in progress or active — one agent can only hold one." };
+  }
+  return { ok: true };
+}
+
+/** Full assignment decision: local checks, then the Zadarma-verified facts.
+ * Same hard Caller ID gate as evaluateReactivation — an absent/ambiguous/
+ * mismatched Caller ID refuses the assignment instead of enabling browser
+ * calling under an unverified Caller ID, and nothing is "fixed" on Zadarma
+ * automatically. Exported for direct testing. */
+export function evaluateAssignment(input: {
+  row: Pick<ZadarmaExtension, "status" | "companyId" | "userId" | "sipExtension"> | undefined;
+  targetCompanyId: string;
+  agentAssignable: boolean;
+  agentAlreadyHasExtension: boolean;
+  existsOnZadarmaAccount: boolean;
+  reportedCallerId: string | null;
+  companyActiveNumber: string | null;
+}): { ok: true } | { ok: false; reason: AssignExtensionReason; message: string } {
+  const local = evaluateAssignmentLocal(input);
+  if (!local.ok) return local;
+  if (!input.existsOnZadarmaAccount) {
+    return {
+      ok: false,
+      reason: "not_found_on_account",
+      message: "This extension was not found among this Zadarma account's real extensions — it may have been removed on Zadarma's side. It can't be assigned.",
+    };
+  }
+  if (!input.companyActiveNumber) {
+    return { ok: false, reason: "no_number", message: "This company has no active Zadarma number to verify the extension's Caller ID against." };
+  }
+  if (!input.reportedCallerId || isAmbiguousCallerId(input.reportedCallerId)) {
+    return {
+      ok: false,
+      reason: "caller_id_ambiguous",
+      message: `Zadarma reports no clear Caller ID ("${input.reportedCallerId ?? "none"}") for this extension, so it can't be safely assigned — it must match ${input.companyActiveNumber}. This is expected for an extension that was revoked (revoking clears its Caller ID). ${NO_ZADARMA_CHANGE_NOTE}`,
+    };
+  }
+  if (!phonesMatch(input.reportedCallerId, input.companyActiveNumber)) {
+    return {
+      ok: false,
+      reason: "caller_id_mismatch",
+      message: `This extension's Caller ID on Zadarma (${input.reportedCallerId}) doesn't match this company's active number (${input.companyActiveNumber}), so it can't be safely assigned. ${NO_ZADARMA_CHANGE_NOTE}`,
+    };
+  }
+  return { ok: true };
+}
+
+/** "Assign" — gives an UNASSIGNED extension to an eligible agent of the
+ * same company, reusing the same row. Verifies against Zadarma (read-only)
+ * that the extension still exists there and that its Caller ID still matches
+ * the company's active number; refuses with a clear reason otherwise. The
+ * final write is guarded (status UNASSIGNED, no agent, same company) and
+ * audited in one transaction; a concurrent assignment of the same extension
+ * or the same agent loses cleanly. */
+export async function assignUnassignedExtension(input: {
+  extensionRowId: string;
+  companyId: string;
+  userId: string;
+}): Promise<AssignExtensionResult> {
+  const session = await assertSuperuser();
+
+  if (!zadarmaProvider.isZadarmaConfigured()) {
+    return { ok: false, reason: "not_configured", message: "Zadarma is not configured yet (missing ZADARMA_API_KEY/ZADARMA_API_SECRET)." };
+  }
+
+  const current = await zadarmaExtensionsRepo.findById(input.extensionRowId);
+  const assignable = await usersRepo.findAssignableForCompany(input.companyId);
+  const agentExisting = await zadarmaExtensionsRepo.findActiveOrPendingByUserId(input.userId);
+  const localFacts = {
+    row: current,
+    targetCompanyId: input.companyId,
+    agentAssignable: assignable.some((u) => u.id === input.userId),
+    agentAlreadyHasExtension: Boolean(agentExisting),
+  };
+  const local = evaluateAssignmentLocal(localFacts);
+  if (!local.ok) return local;
+  const sipExtension = current!.sipExtension as string;
+
+  let verified: { numbers: number[] };
+  try {
+    verified = await zadarmaProvider.listPbxExtensions();
+  } catch (e) {
+    const { reason, message } = classifyError(e);
+    return { ok: false, reason, message };
+  }
+  const existsOnZadarmaAccount = verified.numbers.some((n) => String(n) === sipExtension);
+
+  let reportedCallerId: string | null = null;
+  if (existsOnZadarmaAccount) {
+    try {
+      reportedCallerId = extractCallerId(await zadarmaProvider.getPbxExtensionInfo(sipExtension));
+    } catch (e) {
+      const { reason, message } = classifyError(e);
+      return { ok: false, reason, message };
+    }
+  }
+
+  const activeNumber = await zadarmaNumbersRepo.findActiveByCompanyId(input.companyId);
+  const decision = evaluateAssignment({
+    ...localFacts,
+    existsOnZadarmaAccount,
+    reportedCallerId,
+    companyActiveNumber: activeNumber?.number ?? null,
+  });
+  if (!decision.ok) return decision;
+
+  try {
+    const row = await zadarmaExtensionsRepo.assignUnassigned(
+      input.extensionRowId,
+      { companyId: input.companyId, userId: input.userId, callerIdNumber: reportedCallerId as string },
+      session.user.id
+    );
+    if (!row) {
+      return { ok: false, reason: "conflict", message: "This extension was assigned or changed by another request just now — nothing was changed. Refresh and try again." };
+    }
+    return { ok: true, sipExtension: row.sipExtension as string, callerIdNumber: reportedCallerId as string };
+  } catch (e) {
+    if (isUniqueViolation(e)) {
+      return { ok: false, reason: "already_has_extension", message: "This agent was given another extension by a different request just now — nothing was changed." };
+    }
+    throw e;
+  }
 }

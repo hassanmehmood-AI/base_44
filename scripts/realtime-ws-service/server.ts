@@ -59,10 +59,34 @@ const NOTIFY_CHANNEL = "social_messages";
  * controlled secret, without needing to run this file's env-var-gated
  * bottom section — see room-isolation.test.ts. Behavior is unchanged from
  * before this extraction; only the wrapping is new. */
+/** Browser origins allowed to connect: the CRM's own origin (CRM_BASE_URL)
+ * plus any extra origins from CRM_ALLOWED_ORIGINS (comma-separated) — e.g.
+ * the previous domain while users move over to a new one. Each entry is
+ * reduced to its bare origin (scheme://host[:port], no path or trailing
+ * slash), because CORS compares origins exactly and a stray "/" would
+ * silently block every browser. Invalid entries are skipped, duplicates
+ * removed. Exported for direct testing. */
+export function resolveAllowedOrigins(crmBaseUrl: string, extraOrigins?: string): string[] {
+  const origins: string[] = [];
+  for (const raw of [crmBaseUrl, ...(extraOrigins ?? "").split(",")]) {
+    const value = raw.trim();
+    if (!value) continue;
+    try {
+      const origin = new URL(value).origin;
+      if (origin !== "null" && !origins.includes(origin)) origins.push(origin);
+    } catch {
+      // not a URL — skipped rather than crashing the service
+    }
+  }
+  return origins;
+}
+
 export function createIoServer(options: {
   httpServer: ReturnType<typeof createServer>;
   wsAuthSecret: string;
   crmBaseUrl: string;
+  /** Overrides crmBaseUrl as the CORS allow-list when given (see resolveAllowedOrigins). */
+  allowedOrigins?: string[];
 }): Server {
   const io = new Server(options.httpServer, {
     // Socket.IO's default — starts on HTTP long-polling and upgrades to a real
@@ -70,7 +94,7 @@ export function createIoServer(options: {
     // guide: this is what they recommend and confirm "works reliably through
     // Railway's proxy" (not assumed — checked before building this).
     transports: ["polling", "websocket"],
-    cors: { origin: options.crmBaseUrl, credentials: false },
+    cors: { origin: options.allowedOrigins && options.allowedOrigins.length > 0 ? options.allowedOrigins : options.crmBaseUrl, credentials: false },
   });
 
   // Token verification happens once per connection attempt, never trusting
@@ -156,7 +180,10 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     res.end();
   });
 
-  const io = createIoServer({ httpServer, wsAuthSecret: WS_AUTH_SECRET, crmBaseUrl: CRM_BASE_URL });
+  const allowedOrigins = resolveAllowedOrigins(CRM_BASE_URL, process.env.CRM_ALLOWED_ORIGINS);
+  if (allowedOrigins.length === 0) throw new Error("CRM_BASE_URL is not a valid URL.");
+  console.log(`[realtime-ws] allowed browser origins: ${allowedOrigins.join(", ")}`);
+  const io = createIoServer({ httpServer, wsAuthSecret: WS_AUTH_SECRET, crmBaseUrl: CRM_BASE_URL, allowedOrigins });
 
   io.on("connection", (socket) => {
     connectedSockets++;
