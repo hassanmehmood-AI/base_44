@@ -420,6 +420,17 @@ function CallWorkspace({
         stallTimeoutRef.current = null;
       }
       stopTimer();
+      // Never connected (still "requesting") and the SIP layer reported why:
+      // show that reason and offer the explicit phone-callback fallback,
+      // rather than a misleading "Call ended — log the result".
+      const failure = state === "requesting" ? phone.getZadarmaError() : null;
+      if (failure) {
+        setError(t(`The browser call failed — ${failure}`, `La llamada por navegador falló — ${failure}`));
+        setOfferCallbackFallback(true);
+        setViaBrowser(false);
+        setState("idle");
+        return;
+      }
       setState("ended");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only re-runs on the phone status transition, not every render

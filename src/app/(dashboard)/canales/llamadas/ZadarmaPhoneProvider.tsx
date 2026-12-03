@@ -299,12 +299,96 @@ function hideDefaultWidgetUi() {
  * Never includes the key: Zadarma's errorText is a human message. */
 function getZadarmaApiError(): string | null {
   const api = window.zdrmWPhI?.apiWidget;
-  if (!api) return null;
-  const code = api.errorCode;
-  const text = api.errorText;
-  if (!code && !text) return null;
-  const parts = [code ? String(code) : null, text ? String(text) : null].filter(Boolean);
-  return parts.join(": ");
+  if (api) {
+    const code = api.errorCode;
+    const text = api.errorText;
+    if (code || text) {
+      const parts = [code ? String(code) : null, text ? String(text) : null].filter(Boolean);
+      return parts.join(": ");
+    }
+  }
+  // Fall back to the SIP-level reason captured by installSipDiagnostics.
+  return lastSipFailure;
+}
+
+// ---------------------------------------------------------------------------
+// SIP-level failure capture.
+//
+// Zadarma's widget-api attaches its own 'failed' handler to each JsSIP call
+// session, but only distinguishes cause "Busy"/"Rejected" and reports every
+// other failure as a bare "canceled" — the real reason (JsSIP cause, SIP
+// status code and reason phrase, which side ended it) is discarded. These
+// hooks wrap JsSIP's own UA.prototype.start/call (JsSIP is loaded globally by
+// Zadarma's loader; Zadarma creates a fresh UA per call via `new JsSIP.UA`
+// and calls `ua.start()` / `ua.call()`), and only ADD listeners — Zadarma's
+// handlers and the call itself are untouched. Only non-secret values are
+// recorded: cause, SIP status code/phrase, originator, socket close code.
+// ---------------------------------------------------------------------------
+
+type JsSipEmitter = { on: (event: string, handler: (e: Record<string, unknown>) => void) => void };
+type JsSipUaPrototype = {
+  start: (...args: unknown[]) => unknown;
+  call: (...args: unknown[]) => unknown;
+  __growthOnDiagnostics?: boolean;
+};
+
+let lastSipFailure: string | null = null;
+
+function resetSipFailure() {
+  lastSipFailure = null;
+}
+
+function describeSipFailure(e: Record<string, unknown>): string {
+  const message = e.message as { status_code?: unknown; reason_phrase?: unknown } | undefined;
+  const parts = [`SIP call failed: ${String(e.cause ?? "unknown cause")}`];
+  if (message?.status_code) parts.push(`(SIP ${String(message.status_code)}${message.reason_phrase ? ` ${String(message.reason_phrase)}` : ""})`);
+  if (e.originator) parts.push(`— ended by ${e.originator === "local" ? "this browser" : e.originator === "remote" ? "Zadarma / the other side" : String(e.originator)}`);
+  return parts.join(" ");
+}
+
+function installSipDiagnostics() {
+  const jssip = (window as unknown as { JsSIP?: { UA?: { prototype?: JsSipUaPrototype } } }).JsSIP;
+  const proto = jssip?.UA?.prototype;
+  if (!proto || proto.__growthOnDiagnostics) return;
+  proto.__growthOnDiagnostics = true;
+  const originalStart = proto.start;
+  const originalCall = proto.call;
+
+  proto.start = function (this: JsSipEmitter, ...args: unknown[]) {
+    try {
+      this.on("connected", () => log("SIP socket connected"));
+      this.on("disconnected", (e) => {
+        log("SIP socket disconnected", { code: e?.code, reason: e?.reason, error: Boolean(e?.error) });
+      });
+      this.on("registrationFailed", (e) => {
+        const response = e?.response as { status_code?: unknown; reason_phrase?: unknown } | undefined;
+        lastSipFailure = `SIP registration failed: ${String(e?.cause ?? "unknown cause")}${response?.status_code ? ` (SIP ${String(response.status_code)} ${String(response.reason_phrase ?? "")})` : ""}`;
+        log("SIP registration failed", { cause: e?.cause, statusCode: response?.status_code, reason: response?.reason_phrase });
+      });
+    } catch (err) {
+      log("could not attach SIP socket diagnostics (non-fatal)", { error: err instanceof Error ? err.message : String(err) });
+    }
+    return originalStart.apply(this, args);
+  };
+
+  proto.call = function (this: unknown, ...args: unknown[]) {
+    const session = originalCall.apply(this, args) as JsSipEmitter | undefined;
+    try {
+      session?.on("progress", (e) => {
+        const response = e?.response as { status_code?: unknown; reason_phrase?: unknown } | undefined;
+        log("SIP call progress", { statusCode: response?.status_code, reason: response?.reason_phrase });
+      });
+      session?.on("failed", (e) => {
+        lastSipFailure = describeSipFailure(e ?? {});
+        const message = e?.message as { status_code?: unknown; reason_phrase?: unknown } | undefined;
+        log("SIP call failed", { cause: e?.cause, statusCode: message?.status_code, reason: message?.reason_phrase, originator: e?.originator });
+      });
+    } catch (err) {
+      log("could not attach SIP call diagnostics (non-fatal)", { error: err instanceof Error ? err.message : String(err) });
+    }
+    return session;
+  };
+  log("SIP diagnostics installed");
 }
 
 function waitForRegMethod(timeoutMs = 20000): Promise<void> {
@@ -394,6 +478,7 @@ function ensureWidgetScriptsLoaded(sip: string, key: string, lang: string): Prom
       .then(() => waitForRegMethod())
       .then(() => {
         log("widget API ready (zdrmWPhI.apiWidget.reg exists)");
+        installSipDiagnostics();
       })
       .catch((e) => {
         widgetLoadPromise = null;
@@ -772,6 +857,10 @@ export function ZadarmaPhoneProvider({
     (number: string) => {
       if (status !== "ready") return false;
       log("placeCall invoked", { numberLength: number.length });
+      // Idempotent; also covers the case where JsSIP finished loading after
+      // the widget API became ready.
+      installSipDiagnostics();
+      resetSipFailure();
       try {
         // apiWidget.call — zdrmWPhI.call doesn't exist in widget v8 (the
         // old optional-chained call silently did nothing). The API returns
