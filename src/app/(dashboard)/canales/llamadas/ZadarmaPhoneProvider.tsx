@@ -338,10 +338,31 @@ function resetSipFailure() {
   lastSipFailure = null;
 }
 
+/** The provider's own explanation, when a SIP response carries one —
+ * Zadarma/carriers typically put the precise cause of a 4xx/5xx in a
+ * `Reason` (e.g. "Q.850;cause=…;text=…") or `Warning` header. Only these
+ * two diagnostic headers are read; nothing else from the message. */
+function sipResponseExplanation(message: unknown): string | null {
+  const getHeader = (message as { getHeader?: (name: string) => unknown } | undefined)?.getHeader;
+  if (typeof getHeader !== "function") return null;
+  const values: string[] = [];
+  for (const name of ["Reason", "Warning"]) {
+    try {
+      const value = getHeader.call(message, name);
+      if (value) values.push(`${name}: ${String(value)}`);
+    } catch {
+      // header not present / not readable — ignore
+    }
+  }
+  return values.length > 0 ? values.join(" | ").slice(0, 300) : null;
+}
+
 function describeSipFailure(e: Record<string, unknown>): string {
   const message = e.message as { status_code?: unknown; reason_phrase?: unknown } | undefined;
   const parts = [`SIP call failed: ${String(e.cause ?? "unknown cause")}`];
   if (message?.status_code) parts.push(`(SIP ${String(message.status_code)}${message.reason_phrase ? ` ${String(message.reason_phrase)}` : ""})`);
+  const explanation = sipResponseExplanation(e.message);
+  if (explanation) parts.push(`[${explanation}]`);
   if (e.originator) parts.push(`— ended by ${e.originator === "local" ? "this browser" : e.originator === "remote" ? "Zadarma / the other side" : String(e.originator)}`);
   return parts.join(" ");
 }
@@ -381,7 +402,13 @@ function installSipDiagnostics() {
       session?.on("failed", (e) => {
         lastSipFailure = describeSipFailure(e ?? {});
         const message = e?.message as { status_code?: unknown; reason_phrase?: unknown } | undefined;
-        log("SIP call failed", { cause: e?.cause, statusCode: message?.status_code, reason: message?.reason_phrase, originator: e?.originator });
+        log("SIP call failed", {
+          cause: e?.cause,
+          statusCode: message?.status_code,
+          reason: message?.reason_phrase,
+          originator: e?.originator,
+          explanation: sipResponseExplanation(e?.message),
+        });
       });
     } catch (err) {
       log("could not attach SIP call diagnostics (non-fatal)", { error: err instanceof Error ? err.message : String(err) });
