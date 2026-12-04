@@ -6,6 +6,7 @@ import * as contactsService from "@/server/services/contacts";
 import * as zadarmaWebrtcAuthService from "@/server/services/zadarmaWebrtcAuth";
 import { UnauthorizedError } from "@/server/services/authorization";
 import { ProviderNotConfiguredError } from "@/server/integrations/errors";
+import { ZadarmaApiError, ZadarmaAuthError, ZadarmaNetworkError, ZadarmaRateLimitError } from "@/server/integrations/zadarma";
 import type { CallDirection, CallStatus } from "@/server/constants";
 
 export type ActionResult = { error?: string; ok?: true };
@@ -63,6 +64,13 @@ export async function initiateCallAction(contactId: string): Promise<ActionResul
   } catch (e) {
     if (e instanceof ProviderNotConfiguredError) return { error: e.message };
     if (e instanceof UnauthorizedError) return { error: "You don't have access to that contact." };
+    // Zadarma's own reply to the phone-callback request (e.g. "Not
+    // authorized" when the API key lacks permission for the callback
+    // method) — labelled as such, so it's never mistaken for a CRM
+    // permission error or a browser (SIP) call failure.
+    if (e instanceof ZadarmaApiError || e instanceof ZadarmaAuthError || e instanceof ZadarmaRateLimitError || e instanceof ZadarmaNetworkError) {
+      return { error: `Phone callback failed (Zadarma API): ${e.message}` };
+    }
     if (e instanceof Error) return { error: e.message };
     throw e;
   }

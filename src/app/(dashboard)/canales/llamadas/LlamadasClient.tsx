@@ -371,6 +371,13 @@ function CallWorkspace({
   // real, billable callback without the agent choosing it.
   const [offerCallbackFallback, setOfferCallbackFallback] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // The phone context as of the LATEST render. handleStartCall awaits a
+  // server round-trip before dialing; reading `phone` from its closure would
+  // use the state from the moment of the click, which can be stale by then.
+  const phoneRef = useRef(phone);
+  useEffect(() => {
+    phoneRef.current = phone;
+  });
 
   useEffect(() => {
     return () => {
@@ -508,6 +515,10 @@ function CallWorkspace({
   const browserCallActive = phone?.status === "ready" || phone?.status === "dialing" || phone?.status === "on_call";
   const browserDialing = state === "requesting" && viaBrowser && phone?.status === "dialing";
   const canCall = zadarmaConfigured && !!assignedNumber && !!contact.phone;
+  // Browser calling is still starting up (credential, microphone, Zadarma
+  // scripts, registration). The Call button waits for it instead of letting
+  // an early click fall through to a different calling method.
+  const browserStarting = phone?.status === "checking" || phone?.status === "connecting";
 
   async function handleStartCall() {
     setError(undefined);
@@ -531,28 +542,55 @@ function CallWorkspace({
       return;
     }
 
-    // Browser calling first, when it's actually ready — falls back to the
-    // existing callback flow for every other reason (not ready, no
-    // extension, provisioning disabled, etc.), automatically and silently
-    // — same button either way, same authorization already passed above.
-    if (phone && browserCallReady) {
-      const placed = phone.placeCall(auth.phone);
+    // Browser calling only — never a silent switch to the phone-callback
+    // method. The phone's status is read AFTER the await above (latest
+    // render), not from the moment of the click.
+    const currentPhone = phoneRef.current;
+    if (currentPhone?.status === "ready") {
+      const placed = currentPhone.placeCall(auth.phone);
       if (placed) {
         setViaBrowser(true);
         armStallTimeout();
         return;
       }
-    }
-
-    setViaBrowser(false);
-    const result = await initiateCallAction(contact.id);
-    if (result.error) {
-      setError(result.error);
+      const zadarmaError = currentPhone.getZadarmaError();
+      setError(
+        zadarmaError
+          ? t(`The browser call didn't start — Zadarma: ${zadarmaError}`, `La llamada por navegador no se inició — Zadarma: ${zadarmaError}`)
+          : t("The browser call didn't start. Please try again in a moment.", "La llamada por navegador no se inició. Inténtalo de nuevo en un momento.")
+      );
+      setOfferCallbackFallback(true);
       setState("idle");
       return;
     }
-    startTimerIfNeeded();
-    setState("in_call");
+
+    // Browser calling isn't usable right now — explain why and offer the
+    // phone callback as an explicit, agent-chosen alternative (it can place
+    // a real, billable call, so it is never started automatically).
+    setError(browserUnavailableMessage(currentPhone));
+    setOfferCallbackFallback(true);
+    setViaBrowser(false);
+    setState("idle");
+  }
+
+  function browserUnavailableMessage(current: typeof phone): string {
+    switch (current?.status) {
+      case "checking":
+      case "connecting":
+        return t("Browser calling is still starting — please wait a moment and try again.", "Las llamadas por navegador aún se están iniciando — espera un momento e inténtalo de nuevo.");
+      case "dialing":
+      case "on_call":
+      case "incoming":
+        return t("Another call is already in progress.", "Ya hay otra llamada en curso.");
+      case "not_leader":
+        return t("Browser calling is active in another tab — use that tab, or close it and reload this one.", "Las llamadas por navegador están activas en otra pestaña — usa esa pestaña, o ciérrala y recarga esta.");
+      case "mic_denied":
+        return t("Browser calling can't use your microphone.", "Las llamadas por navegador no pueden usar tu micrófono.") + (current.unavailableReason ? ` ${current.unavailableReason}` : "");
+      case "unavailable":
+        return t("Browser calling isn't available.", "Las llamadas por navegador no están disponibles.") + (current.unavailableReason ? ` ${current.unavailableReason}` : "");
+      default:
+        return t("Browser calling isn't available on this page.", "Las llamadas por navegador no están disponibles en esta página.");
+    }
   }
 
   function handleEndCall() {
@@ -574,7 +612,9 @@ function CallWorkspace({
 
   const statusLabel =
     state === "idle"
-      ? t("Ready to call", "Listo para llamar")
+      ? browserStarting
+        ? t("Preparing browser calling…", "Preparando llamadas por navegador…")
+        : t("Ready to call", "Listo para llamar")
       : state === "requesting"
         ? viaBrowser
           ? phone?.status === "dialing"
@@ -639,7 +679,7 @@ function CallWorkspace({
         ) : (
           <button
             onClick={handleStartCall}
-            disabled={!canCall || state === "requesting"}
+            disabled={!canCall || state === "requesting" || browserStarting}
             aria-label={t("Call", "Llamar")}
             className="flex h-16 w-16 items-center justify-center rounded-full bg-sidebar-active text-white shadow-lg shadow-brand/30 transition-transform hover:scale-105 hover:bg-[color-mix(in_srgb,var(--sidebar-active)_82%,black)] disabled:opacity-40 disabled:hover:scale-100"
           >
