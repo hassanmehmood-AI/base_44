@@ -50,7 +50,7 @@ function ZadarmaCallBar() {
   const phone = useZadarmaPhone();
   if (!phone) return null;
 
-  const { status, unavailableReason, incomingNumber, muted, answerCall, rejectCall, hangUp, toggleMute } = phone;
+  const { status, unavailableReason, incomingNumber, muted, answerCall, rejectCall, hangUp, toggleMute, remoteRinging } = phone;
 
   const statusText: Record<typeof status, string> = {
     checking: t("Connecting to browser calling...", "Conectando a llamadas desde el navegador..."),
@@ -59,7 +59,9 @@ function ZadarmaCallBar() {
     mic_denied: t("Browser calling couldn't access your microphone:", "Las llamadas desde el navegador no pudieron acceder a tu micrófono:"),
     connecting: t("Setting up browser calling...", "Configurando llamadas desde el navegador..."),
     ready: t("Browser calling is ready — use the Call button on a lead.", "Las llamadas desde el navegador están listas — usa el botón Llamar en un cliente."),
-    dialing: t("Calling… waiting for the other side to answer.", "Llamando… esperando a que contesten."),
+    dialing: remoteRinging
+      ? t("Ringing… waiting for the other side to answer.", "Sonando… esperando a que contesten.")
+      : t("Calling…", "Llamando…"),
     on_call: t("Call in progress.", "Llamada en curso."),
     incoming: t("Incoming call", "Llamada entrante"),
   };
@@ -617,9 +619,9 @@ function CallWorkspace({
         : t("Ready to call", "Listo para llamar")
       : state === "requesting"
         ? viaBrowser
-          ? phone?.status === "dialing"
+          ? phone?.status === "dialing" && phone.remoteRinging
             ? t("Ringing… waiting for an answer", "Sonando… esperando respuesta")
-            : t("Calling in browser...", "Llamando desde el navegador...")
+            : t("Calling…", "Llamando…")
           : t("Requesting callback...", "Solicitando llamada...")
         : state === "in_call"
           ? t("Call in progress", "Llamada en curso")

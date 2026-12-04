@@ -83,6 +83,11 @@ export type ZadarmaPhoneContextValue = {
    * shown to the agent when a browser call fails, instead of a generic
    * message. Null when Zadarma reported nothing. */
   getZadarmaError: () => string | null;
+  /** True once the network reports the outgoing call is actually ringing
+   * (SIP 180 Ringing or 183 Session Progress) — before that the call is
+   * still being set up ("Calling…"). Only meaningful while status is
+   * "dialing". */
+  remoteRinging: boolean;
 };
 
 const ZadarmaPhoneContext = createContext<ZadarmaPhoneContextValue | null>(null);
@@ -333,9 +338,13 @@ type JsSipUaPrototype = {
 };
 
 let lastSipFailure: string | null = null;
+// Highest SIP provisional response (180/183) seen for the current outgoing
+// call — lets the UI say "Ringing…" only once the network actually rings.
+let lastSipProgressCode: number | null = null;
 
 function resetSipFailure() {
   lastSipFailure = null;
+  lastSipProgressCode = null;
 }
 
 /** The provider's own explanation, when a SIP response carries one —
@@ -397,6 +406,8 @@ function installSipDiagnostics() {
     try {
       session?.on("progress", (e) => {
         const response = e?.response as { status_code?: unknown; reason_phrase?: unknown } | undefined;
+        const code = Number(response?.status_code);
+        if (code === 180 || code === 183) lastSipProgressCode = code;
         log("SIP call progress", { statusCode: response?.status_code, reason: response?.reason_phrase });
       });
       session?.on("failed", (e) => {
@@ -536,6 +547,7 @@ export function ZadarmaPhoneProvider({
   const [unavailableReason, setUnavailableReason] = useState<string | undefined>();
   const [incomingNumber, setIncomingNumber] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [remoteRinging, setRemoteRinging] = useState(false);
 
   const wasTalkingRef = useRef(false);
   const talkingSinceRef = useRef<number | null>(null);
@@ -830,22 +842,51 @@ export function ZadarmaPhoneProvider({
       // explicit hangUp/rejectCall state updates.
       const callState = typeof phone.callState === "string" ? phone.callState : "";
       const previousCallState = lastCallStateRef.current;
+      // A REAL incoming call is announced by Zadarma's push notification,
+      // which (via loader-phone-fn.js's getStatusMessage) sets
+      // zdrmWPhI.status = "incoming" and the caller's number. Zadarma's
+      // widget can ALSO set callState = "incoming" with no call at all: after
+      // an unclean SIP socket close its 'disconnected' handler calls answer()
+      // 1s later, whose callback sets callState = "incoming" — and no
+      // cancel/answered push ever follows to clear it. Without this check
+      // that phantom state showed "Incoming call" and blocked new calls
+      // ("Another call is already in progress").
+      const realIncoming = window.zdrmWPhI?.status === "incoming";
       if (callState !== previousCallState) {
         lastCallStateRef.current = callState;
-        log("callState changed", { from: previousCallState, to: callState });
+        log("callState changed", { from: previousCallState, to: callState, realIncoming });
         if (callState === "outgoing") {
           setStatus((prev) => (prev === "on_call" || prev === "incoming" ? prev : "dialing"));
         } else if (callState === "incoming") {
-          setStatus((prev) => (prev === "on_call" ? prev : "incoming"));
+          setStatus((prev) => {
+            if (prev === "on_call" || prev === "incoming") return prev;
+            if (realIncoming) return "incoming";
+            log("ignored phantom incoming callState (no real incoming call announced by Zadarma)");
+            return prev;
+          });
         } else if (callState === "talking") {
           confirmedByEventRef.current = true;
           setStatus("on_call");
-        } else if (callState === "" && previousCallState !== "") {
+        } else if (callState === "canceling" || (callState === "" && previousCallState !== "")) {
+          // "canceling" = Zadarma ending a ringing incoming call (its
+          // finishCallFn); "" = any call finished/failed/rejected/canceled.
           confirmedByEventRef.current = false;
           setIncomingNumber(null);
           setMuted(false);
+          setRemoteRinging(false);
           setStatus("ready");
         }
+      } else if (callState === "incoming" && realIncoming) {
+        // A real incoming call arriving while a phantom "incoming" state was
+        // already present produces no callState CHANGE — still surface it.
+        setStatus((prev) => (prev === "on_call" || prev === "incoming" ? prev : "incoming"));
+      }
+
+      // "Calling…" vs "Ringing…" for an outgoing call — from the actual SIP
+      // provisional response (180/183), not from the dialing state alone.
+      if (callState === "outgoing") {
+        const ringing = lastSipProgressCode === 180 || lastSipProgressCode === 183;
+        setRemoteRinging((prev) => (prev === ringing ? prev : ringing));
       }
 
       // Phase 3b: call-state FALLBACK only — the getStatusMessage/
@@ -963,7 +1004,7 @@ export function ZadarmaPhoneProvider({
   }, []);
 
   return (
-    <ZadarmaPhoneContext.Provider value={{ status, unavailableReason, incomingNumber, muted, placeCall, answerCall, rejectCall, hangUp, toggleMute, getZadarmaError: getZadarmaApiError }}>
+    <ZadarmaPhoneContext.Provider value={{ status, unavailableReason, incomingNumber, muted, placeCall, answerCall, rejectCall, hangUp, toggleMute, getZadarmaError: getZadarmaApiError, remoteRinging }}>
       {children}
     </ZadarmaPhoneContext.Provider>
   );
