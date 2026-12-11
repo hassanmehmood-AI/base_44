@@ -22,6 +22,11 @@ import * as zadarmaCallEvents from "@/server/services/zadarmaCallEvents";
  * with the single account-wide API secret, since this is one shared
  * account's own PBX, not a multi-tenant provider. */
 export async function POST(request: NextRequest) {
+  // Zadarma's documented handler echoes zd_echo before looking at anything
+  // else, whatever the method — see GET below.
+  const echo = echoResponse(request);
+  if (echo) return echo;
+
   const rawBody = await request.text();
   const fields = parseBody(rawBody, request.headers.get("content-type"));
 
@@ -51,6 +56,25 @@ export async function POST(request: NextRequest) {
   });
 
   return new NextResponse("OK", { status: 200 });
+}
+
+/** Zadarma's URL ownership check: before it accepts this address as a
+ * notification URL, it requests it with ?zd_echo=<random> and requires that
+ * exact value back. src/proxy.ts's own zd_echo bypass never runs here (its
+ * matcher excludes api/webhooks), so the route has to answer it itself. */
+export async function GET(request: NextRequest) {
+  return echoResponse(request) ?? new NextResponse("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+}
+
+/** Plain text with nosniff: the echoed value is attacker-controllable, so a
+ * browser must never be able to render it as HTML. */
+function echoResponse(request: NextRequest): NextResponse | null {
+  const value = new URL(request.url).searchParams.get("zd_echo");
+  if (value === null) return null;
+  return new NextResponse(value, {
+    status: 200,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" },
+  });
 }
 
 /** Zadarma's documented notification delivery is a standard form POST

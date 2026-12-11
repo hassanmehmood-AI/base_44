@@ -82,3 +82,15 @@ test("mapDispositionToStatus maps every documented disposition value, never gues
   assert.equal(mapDispositionToStatus("some-future-zadarma-value"), null);
   assert.equal(mapDispositionToStatus(undefined), null);
 });
+
+test("mapDispositionToStatus accepts Zadarma's real 'no answer' spelling", () => {
+  assert.equal(mapDispositionToStatus("no answer", "INBOUND"), "MISSED");
+  assert.equal(mapDispositionToStatus("no answer", "OUTBOUND"), "NO_ANSWER");
+});
+
+test("mapDispositionToStatus: a caller-cancelled inbound call is missed; outbound statuses are unchanged", () => {
+  assert.equal(mapDispositionToStatus("cancel", "INBOUND"), "MISSED");
+  assert.equal(mapDispositionToStatus("cancel", "OUTBOUND"), "FAILED");
+  assert.equal(mapDispositionToStatus("answered", "INBOUND"), "COMPLETED");
+  assert.equal(mapDispositionToStatus("busy", "INBOUND"), "FAILED");
+});

@@ -121,6 +121,29 @@ export function mapZadarmaCallStatusMessage(msg: string): "incoming" | "confirme
   }
 }
 
+/** The part of a JsSIP RTCSession needed to mute the local microphone. */
+export type MutableCallSession = {
+  mute?: (options: { audio: boolean }) => void;
+  unmute?: (options: { audio: boolean }) => void;
+};
+
+/** Mutes or unmutes the microphone on the live call. Returns false when there
+ * is no call to act on or the library refuses, so the UI never claims "muted"
+ * while the other side can still hear.
+ *
+ * Deliberately not Zadarma's apiWidget.micSwitch: in widget v8 it calls
+ * mute()/unmute() on the session's RTCPeerConnection, which has neither. */
+export function setCallMicMuted(session: MutableCallSession | null | undefined, muted: boolean): boolean {
+  const apply = muted ? session?.mute : session?.unmute;
+  if (!apply) return false;
+  try {
+    apply.call(session, { audio: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const LOG_PREFIX = "[zadarma-widget]";
 /** Structured diagnostic logging for the whole widget lifecycle — every
  * call site below passes only non-secret values (sip login, event names,
@@ -992,16 +1015,14 @@ export function ZadarmaPhoneProvider({
   }, []);
 
   const toggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      try {
-        window.zdrmWPhI?.apiWidget?.micSwitch?.(next ? "off" : "on");
-      } catch {
-        // See answerCall.
-      }
-      return next;
-    });
-  }, []);
+    const next = !muted;
+    const session = window.zdrmWebPhone?.webCallSession as MutableCallSession | null | undefined;
+    if (!setCallMicMuted(session, next)) {
+      log("microphone mute change failed — no active call session", { requestedMuted: next });
+      return;
+    }
+    setMuted(next);
+  }, [muted]);
 
   return (
     <ZadarmaPhoneContext.Provider value={{ status, unavailableReason, incomingNumber, muted, placeCall, answerCall, rejectCall, hangUp, toggleMute, getZadarmaError: getZadarmaApiError, remoteRinging }}>

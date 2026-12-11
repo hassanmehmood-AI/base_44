@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mapZadarmaCallStatusMessage } from "./ZadarmaPhoneProvider";
+import { mapZadarmaCallStatusMessage, setCallMicMuted } from "./ZadarmaPhoneProvider";
 
 // Pure mapping from Zadarma's real getStatusMessage event names (confirmed
 // via static analysis of their public loader-phone-fn.js) to what this
@@ -27,4 +27,25 @@ test("mapZadarmaCallStatusMessage never guesses on 'outgoing' or an unrecognized
   assert.equal(mapZadarmaCallStatusMessage("outgoing"), null);
   assert.equal(mapZadarmaCallStatusMessage("some-future-zadarma-event"), null);
   assert.equal(mapZadarmaCallStatusMessage(""), null);
+});
+
+// Mute — must act on the call session itself, and must never report success
+// when nothing was muted.
+
+test("setCallMicMuted mutes and unmutes the call session's audio", () => {
+  const calls: string[] = [];
+  const session = {
+    mute: (o: { audio: boolean }) => calls.push(`mute:${o.audio}`),
+    unmute: (o: { audio: boolean }) => calls.push(`unmute:${o.audio}`),
+  };
+  assert.equal(setCallMicMuted(session, true), true);
+  assert.equal(setCallMicMuted(session, false), true);
+  assert.deepEqual(calls, ["mute:true", "unmute:true"]);
+});
+
+test("setCallMicMuted reports failure with no session, no mute method, or a throwing library", () => {
+  assert.equal(setCallMicMuted(null, true), false);
+  assert.equal(setCallMicMuted(undefined, false), false);
+  assert.equal(setCallMicMuted({}, true), false);
+  assert.equal(setCallMicMuted({ mute: () => { throw new Error("not ready"); } }, true), false);
 });

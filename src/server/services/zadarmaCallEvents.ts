@@ -76,24 +76,35 @@ export function matchesContactPhone(contactPhone: string | null | undefined, inc
 /** Zadarma's documented `disposition` values (per its API reference) mapped
  * to this app's own CallStatus enum. Returns null for an unrecognized
  * value — callers must never guess a status for a disposition they don't
- * actually recognize. Exported for tests. */
-export function mapDispositionToStatus(disposition: string | undefined): CallStatus | null {
+ * actually recognize. Exported for tests.
+ *
+ * Zadarma writes "no answer" with a space ("no_answer" is still accepted).
+ * An unanswered or caller-cancelled INBOUND call is one this team missed;
+ * the same values on an OUTBOUND call keep their previous meaning. */
+export function mapDispositionToStatus(disposition: string | undefined, direction: CallDirection = "OUTBOUND"): CallStatus | null {
   switch (disposition) {
     case "answered":
       return "COMPLETED";
+    case "no answer":
     case "no_answer":
-      return "NO_ANSWER";
+      return direction === "INBOUND" ? "MISSED" : "NO_ANSWER";
+    case "cancel":
+      return direction === "INBOUND" ? "MISSED" : "FAILED";
     case "busy":
     case "failed":
-    case "cancel":
       return "FAILED";
     default:
       return null;
   }
 }
 
+/** Walks `cause` because drizzle wraps the Postgres error. Same check as
+ * zadarmaExtensionOnboarding.ts, kept here to avoid an import cycle. */
 function isUniqueViolation(e: unknown): boolean {
-  return typeof e === "object" && e !== null && "code" in e && (e as { code?: string }).code === "23505";
+  for (let cur: unknown = e, depth = 0; cur && typeof cur === "object" && depth < 5; cur = (cur as { cause?: unknown }).cause, depth++) {
+    if ((cur as { code?: string }).code === "23505") return true;
+  }
+  return false;
 }
 
 /** The webhook route's ONLY job for each inbound notification: verify the
@@ -176,7 +187,7 @@ async function createCallFromMatch(input: {
    * someone actually answers, so this stays undefined for those. */
   calledByUserId?: string;
 }): Promise<boolean> {
-  const status = mapDispositionToStatus(input.disposition);
+  const status = mapDispositionToStatus(input.disposition, input.direction);
   if (!status) return false; // unrecognized disposition — never guess
 
   // Server-side, re-derived every time from this company's OWN configured
